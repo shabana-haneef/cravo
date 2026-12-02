@@ -5,20 +5,6 @@ import { AppError } from '../../../shared/errors/AppError.js';
 process.env.DELHIVERY_API_TOKEN = 'test_token';
 process.env.DELHIVERY_ENV = 'prod';
 
-const mockRedis = {
-  isOpen: true,
-  get: jest.fn(),
-  setEx: jest.fn(),
-  zRemRangeByScore: jest.fn(),
-  zCard: jest.fn(),
-  zAdd: jest.fn(),
-  expire: jest.fn()
-};
-
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: mockRedis
-}));
-
 await jest.unstable_mockModule('../../../shared/services/logger.js', () => ({
   logger: {
     info: jest.fn(),
@@ -36,7 +22,6 @@ describe('Delhivery Calculate Shipping Cost API', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     axiosGetSpy = jest.spyOn(axios.Axios.prototype, 'get');
-    mockRedis.zCard.mockResolvedValue(0); // Not rate limited by default
   });
 
   afterEach(() => {
@@ -107,10 +92,20 @@ describe('Delhivery Calculate Shipping Cost API', () => {
 
   describe('D. Rate Limiting', () => {
     it('throws 429 when max requests exceeded', async () => {
-      mockRedis.zCard.mockResolvedValueOnce(50); // 50 requests in window
-      await expect(delhiveryService.calculateShippingCost({ originPincode: '110042', destinationPincode: '110053', weightGrams: 500 }))
-        .rejects.toThrow(/rate limit exceeded/i);
-      expect(axiosGetSpy).not.toHaveBeenCalled();
+      const pastTimestamp = Date.now() - 301 * 1000;
+      const dateNowSpy = jest.spyOn(Date, 'now').mockReturnValue(pastTimestamp);
+      try {
+        axiosGetSpy.mockResolvedValue({ data: [{ total_amount: 100 }] });
+        for (let i = 0; i < 50; i++) {
+          await delhiveryService.calculateShippingCost({ originPincode: '110042', destinationPincode: '110053', weightGrams: 500 });
+        }
+        axiosGetSpy.mockClear();
+        await expect(delhiveryService.calculateShippingCost({ originPincode: '110042', destinationPincode: '110053', weightGrams: 500 }))
+          .rejects.toThrow(/rate limit exceeded/i);
+        expect(axiosGetSpy).not.toHaveBeenCalled();
+      } finally {
+        dateNowSpy.mockRestore();
+      }
     });
   });
 

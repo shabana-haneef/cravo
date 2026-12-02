@@ -1,23 +1,63 @@
 import { PrismaClient } from '@prisma/client';
-import { redis } from '../../../config/redis.js';
 import { logger } from '../../../shared/services/logger.js';
 
 const prisma = new PrismaClient();
 
 const BASE_URL = 'https://cravo.com';
 const MAX_URLS_PER_SITEMAP = 10000;
+const SITEMAP_CACHE_TTL_MS = 48 * 60 * 60 * 1000; // 48 hours
+const MAX_CACHE_ENTRIES = 500;
+
+const sitemapCache = new Map();
+
+function setCache(key, value, ttlMs = SITEMAP_CACHE_TTL_MS) {
+  const now = Date.now();
+  if (!sitemapCache.has(key) && sitemapCache.size >= MAX_CACHE_ENTRIES) {
+    for (const [k, entry] of sitemapCache.entries()) {
+      if (entry.expiresAt <= now) {
+        sitemapCache.delete(k);
+      }
+    }
+    if (sitemapCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = sitemapCache.keys().next().value;
+      if (oldestKey !== undefined) sitemapCache.delete(oldestKey);
+    }
+  }
+  sitemapCache.set(key, { value, expiresAt: now + ttlMs });
+}
+
+function getCache(key) {
+  const entry = sitemapCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    sitemapCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
 
 export class SitemapService {
   /**
-   * Main cron job entry point. Generates and caches all sitemaps in Redis.
+   * Clears all in-memory sitemap cache entries.
+   * @returns {number} Number of cleared entries
+   */
+  static clearCache() {
+    const count = sitemapCache.size;
+    sitemapCache.clear();
+    return count;
+  }
+
+  /**
+   * Main cron job entry point. Generates and caches all sitemaps in memory.
    */
   static async buildAllAndCache() {
     try {
       logger.info('Sitemap generation started');
+      sitemapCache.clear();
       
       // 1. Static Sitemap
       const staticXml = this._generateStaticXml();
-      await redis.setEx('sitemap:static', 86400 * 2, staticXml);
+      setCache('sitemap:static', staticXml);
       
       // 2. Categories Sitemap
       const categories = await prisma.category.findMany({
@@ -25,7 +65,7 @@ export class SitemapService {
         select: { slug: true, updatedAt: true }
       });
       const categoriesXml = this._generateCategoriesXml(categories);
-      await redis.setEx('sitemap:categories', 86400 * 2, categoriesXml);
+      setCache('sitemap:categories', categoriesXml);
 
       // 3. Shops / Brands Sitemap
       const shops = await prisma.shop.findMany({
@@ -33,7 +73,7 @@ export class SitemapService {
         select: { slug: true, updatedAt: true }
       });
       const shopsXml = this._generateShopsXml(shops);
-      await redis.setEx('sitemap:shops', 86400 * 2, shopsXml);
+      setCache('sitemap:shops', shopsXml);
 
       // 4. Products Sitemaps (Paginated)
       const productCount = await prisma.product.count({
@@ -49,17 +89,17 @@ export class SitemapService {
           take: MAX_URLS_PER_SITEMAP
         });
         const productXml = this._generateProductsXml(products);
-        await redis.setEx(`sitemap:products:${i + 1}`, 86400 * 2, productXml);
+        setCache(`sitemap:products:${i + 1}`, productXml);
       }
 
       // 5. Sitemap Index
       const indexXml = this._generateSitemapIndex(pages);
-      await redis.setEx('sitemap:index', 86400 * 2, indexXml);
+      setCache('sitemap:index', indexXml);
 
       // 6. Meta keys for pagination count
-      await redis.setEx('sitemap:product_pages', 86400 * 2, pages.toString());
+      setCache('sitemap:product_pages', pages.toString());
 
-      logger.info('Sitemap generation completed and cached to Redis successfully.');
+      logger.info('Sitemap generation completed and cached in memory successfully.');
     } catch (error) {
       logger.error({ error }, 'Failed to generate sitemap');
       throw error;
@@ -68,28 +108,28 @@ export class SitemapService {
 
   // Retrievers that hit cache first
   static async getIndex() {
-    let xml = await redis.get('sitemap:index');
+    let xml = getCache('sitemap:index');
     if (!xml) {
       await this.buildAllAndCache();
-      xml = await redis.get('sitemap:index');
+      xml = getCache('sitemap:index');
     }
     return xml;
   }
 
   static async getStatic() {
-    return await redis.get('sitemap:static');
+    return getCache('sitemap:static');
   }
 
   static async getCategories() {
-    return await redis.get('sitemap:categories');
+    return getCache('sitemap:categories');
   }
 
   static async getShops() {
-    return await redis.get('sitemap:shops');
+    return getCache('sitemap:shops');
   }
 
   static async getProductsPage(page) {
-    return await redis.get(`sitemap:products:${page}`);
+    return getCache(`sitemap:products:${page}`);
   }
 
   // XML Generators

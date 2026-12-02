@@ -6,17 +6,11 @@ import { AppError } from '../../../shared/errors/AppError.js';
 process.env.DELHIVERY_API_TOKEN = 'test_delhivery_token_waybill';
 process.env.DELHIVERY_ENV = 'prod';
 
-// Mock Redis
-const mockRedis = {
-  isOpen: true,
-  zRemRangeByScore: jest.fn().mockResolvedValue(0),
-  zCard: jest.fn().mockResolvedValue(0),
-  zAdd: jest.fn().mockResolvedValue(1),
-  expire: jest.fn().mockResolvedValue(true)
-};
+// Mock shared rate limiter
+const mockCheckSlidingRateLimit = jest.fn().mockResolvedValue(undefined);
 
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: mockRedis
+await jest.unstable_mockModule('../../../shared/utils/rateLimiter.js', () => ({
+  checkSlidingRateLimit: mockCheckSlidingRateLimit
 }));
 
 // Mock logger
@@ -210,7 +204,12 @@ describe('Delhivery Bulk Waybill Inventory System', () => {
 
   describe('4. Rate Limit Protection (5 requests / 5 minutes)', () => {
     it('blocks the 6th request within the 5-minute window', async () => {
-      mockRedis.zCard.mockResolvedValueOnce(5);
+      mockCheckSlidingRateLimit.mockRejectedValueOnce(
+        new AppError(
+          'Delhivery Bulk Waybill API rate limit reached (maximum 5 requests per 5 minutes). Please wait before fetching more waybills.',
+          429
+        )
+      );
 
       await expect(waybillInventoryService.fetchAndStoreWaybills(10)).rejects.toThrow(
         'Delhivery Bulk Waybill API rate limit reached'

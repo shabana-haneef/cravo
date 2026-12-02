@@ -1,5 +1,4 @@
 import prisma from '../../../lib/prisma.js';
-import { redis } from '../../../config/redis.js';
 import axios from 'axios';
 import { v2 as cloudinary } from 'cloudinary';
 import { logger } from '../../../shared/services/logger.js';
@@ -45,7 +44,6 @@ export const integrationsService = {
 
     const report = {
       database: await this.checkDatabase(),
-      redis: await this.checkRedis(),
       smtp: await this.checkSMTP(),
       cloudinary: await this.checkCloudinary(),
       razorpay: await this.checkRazorpay(),
@@ -87,46 +85,6 @@ export const integrationsService = {
         responseTime: Date.now() - start,
         lastChecked: new Date(),
         details: { activeConnections: 0 }
-      };
-    }
-  },
-
-  async checkRedis() {
-    const start = Date.now();
-    try {
-      if (redis && redis.isOpen) {
-        await redis.ping();
-        // Get memory usage if possible
-        let memoryUsage = 'N/A';
-        try {
-          const info = await redis.info('memory');
-          const match = info.match(/used_memory_human:([^\r\n]+)/);
-          if (match) memoryUsage = match[1];
-        } catch (e) {}
-
-        return {
-          service: 'Redis',
-          status: 'HEALTHY',
-          responseTime: Date.now() - start,
-          lastChecked: new Date(),
-          details: { memoryUsage }
-        };
-      }
-      return {
-        service: 'Redis',
-        status: 'WARNING',
-        responseTime: Date.now() - start,
-        lastChecked: new Date(),
-        details: { memoryUsage: 'Disconnected' }
-      };
-    } catch (e) {
-      this.logEvent('Redis', 'Health Check Failed', 'DOWN');
-      return {
-        service: 'Redis',
-        status: 'DOWN',
-        responseTime: Date.now() - start,
-        lastChecked: new Date(),
-        details: { memoryUsage: 'N/A' }
       };
     }
   },

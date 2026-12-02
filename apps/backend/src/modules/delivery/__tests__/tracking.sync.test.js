@@ -23,18 +23,6 @@ await jest.unstable_mockModule('../../../lib/prisma.js', () => ({
   default: mockPrisma
 }));
 
-// ─── Mock redis (ESM-compatible) ─────────────────────────────────────────────
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: {
-    isOpen: true,
-    get: jest.fn().mockResolvedValue(null),
-    set: jest.fn().mockResolvedValue('OK'),
-    del: jest.fn().mockResolvedValue(1)
-  },
-  pubClient: { isOpen: true, on: jest.fn(), duplicate: jest.fn().mockReturnValue({ on: jest.fn() }) },
-  subClient: { isOpen: true, on: jest.fn(), duplicate: jest.fn().mockReturnValue({ on: jest.fn() }) }
-}));
-
 // ─── Mock logger ─────────────────────────────────────────────────────────────
 await jest.unstable_mockModule('../../../shared/services/logger.js', () => ({
   logger: {

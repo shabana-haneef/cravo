@@ -228,6 +228,18 @@ model PasswordReset {
   @@index([userId])
 }
 
+model OtpToken {
+  id        String   @id @default(cuid())
+  key       String   @unique
+  otpHash   String
+  expiresAt DateTime
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
+}
+
 model RefreshToken {
   id        String   @id @default(cuid())
   userId    String
@@ -907,4 +919,31 @@ enum DelhiveryWaybillStatus {
   USED
   RELEASED
   EXPIRED
+}
+
+enum BackgroundJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model BackgroundJob {
+  id          String              @id @default(cuid())
+  type        String
+  payload     Json                @default("{}")
+  status      BackgroundJobStatus @default(PENDING)
+  attempts    Int                 @default(0)
+  maxAttempts Int                 @default(3)
+  runAt       DateTime            @default(now())
+  lockedAt    DateTime?
+  lockedBy    String?
+  lastError   String?
+  completedAt DateTime?
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  @@index([status, runAt])
+  @@index([status, lockedAt])
+  @@index([type, status])
 }

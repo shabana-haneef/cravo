@@ -15,18 +15,17 @@ await jest.unstable_mockModule('../../../lib/prisma.js', () => ({
   }
 }));
 
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: {
-    isOpen: true,
-    set: jest.fn(),
-    del: jest.fn(),
-    zRemRangeByScore: jest.fn(),
-    zCard: jest.fn(),
-    zAdd: jest.fn(),
-    expire: jest.fn()
-  },
-  pubClient: {},
-  subClient: {}
+const mockReleaseLock = jest.fn().mockResolvedValue(undefined);
+const mockAcquirePgAdvisoryLock = jest.fn(async () => mockReleaseLock);
+const mockCheckSlidingRateLimit = jest.fn().mockResolvedValue(undefined);
+
+await jest.unstable_mockModule('../../../shared/utils/pgAdvisoryLock.js', () => ({
+  acquirePgAdvisoryLock: mockAcquirePgAdvisoryLock,
+  closeAdvisoryLockPool: jest.fn(),
+}));
+
+await jest.unstable_mockModule('../../../shared/utils/rateLimiter.js', () => ({
+  checkSlidingRateLimit: mockCheckSlidingRateLimit,
 }));
 
 const mockAxiosInstance = {
@@ -38,7 +37,6 @@ jest.spyOn(axios, 'create').mockReturnValue(mockAxiosInstance);
 process.env.DELHIVERY_API_TOKEN = 'mock-token';
 
 const { default: prisma } = await import('../../../lib/prisma.js');
-const { redis } = await import('../../../config/redis.js');
 
 const { deliveryService } = await import('../services/delivery.service.js');
 const { delhiveryShipmentService } = await import('../services/delhiveryShipmentService.js');
@@ -46,9 +44,9 @@ const { delhiveryShipmentService } = await import('../services/delhiveryShipment
 describe('Delhivery Generate Shipping Label API', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    redis.set.mockResolvedValue('OK');
-    redis.del.mockResolvedValue(1);
-    redis.zCard.mockResolvedValue(0);
+    mockReleaseLock.mockResolvedValue(undefined);
+    mockAcquirePgAdvisoryLock.mockResolvedValue(mockReleaseLock);
+    mockCheckSlidingRateLimit.mockResolvedValue(undefined);
   });
 
   describe('A. Validation & State Boundaries', () => {
@@ -155,14 +153,18 @@ describe('Delhivery Generate Shipping Label API', () => {
       prisma.delivery.findFirst.mockResolvedValue({ 
         id: 'del_1', trackingNumber: 'AWB1', status: 'BOOKED', shippingLabelUrl: null 
       });
-      redis.set.mockResolvedValue(null); // lock failed
+      mockAcquirePgAdvisoryLock.mockRejectedValueOnce(
+        new AppError('Shipping label generation is already in progress. Please try again in a few seconds.', 429, 'DELHIVERY_LABEL_RATE_LIMITED')
+      );
 
       await expect(deliveryService.getShippingLabel('del_1', { role: 'ADMIN' }, null))
         .rejects.toThrow(/Shipping label generation is already in progress/);
     });
 
     it('enforces 3000/5m rate limit in service', async () => {
-      redis.zCard.mockResolvedValue(3000); // Max requests reached
+      mockCheckSlidingRateLimit.mockRejectedValueOnce(
+        new AppError('Delhivery label generation rate limit exceeded.', 429, 'DELHIVERY_LABEL_RATE_LIMITED')
+      );
 
       await expect(delhiveryShipmentService.generateShippingLabel('AWB1', 'A4'))
         .rejects.toThrow(/Delhivery label generation rate limit exceeded/);

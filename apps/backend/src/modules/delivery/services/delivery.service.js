@@ -7,51 +7,24 @@ import { orderRepository } from '../../orders/repositories/order.repository.js';
 import { notificationService } from '../../notifications/services/notification.service.js';
 import { refundService } from '../../payments/services/refund.service.js';
 import { orderSettingsService } from '../../admin/services/orderSettings.service.js';
-import { redis } from '../../../config/redis.js';
 import { AppError } from '../../../shared/errors/AppError.js';
 import { logger } from '../../../shared/services/logger.js';
+import { acquirePgAdvisoryLock } from '../../../shared/utils/pgAdvisoryLock.js';
 import prisma from '../../../lib/prisma.js';
 import { createHash } from 'crypto';
 
-// Distributed (Redis) and in-memory concurrency locks for operations per delivery
-const activeDeliveryLocks = new Set();
-
-export const acquireDeliveryLock = async (deliveryId, operation = 'delivery', ttlSeconds = 30) => {
+export const acquireDeliveryLock = async (deliveryId, operation = 'delivery') => {
   const lockKey = `lock:delivery:${operation}:${deliveryId}`;
-  const localKey = `${operation}:${deliveryId}`;
   const friendlyOp = operation === 'ewaybill' ? 'e-waybill update' : (operation === 'pickup' ? 'pickup' : 'delivery');
 
-  // 1. Distributed lock via Redis across multiple backend instances
-  if (redis && redis.isOpen && typeof redis.set === 'function') {
-    try {
-      const acquired = await redis.set(lockKey, 'LOCKED', { NX: true, EX: ttlSeconds });
-      if (!acquired) {
-        throw new AppError(`Another ${friendlyOp} operation is currently in progress for this shipment. Please wait.`, 409, 'CONCURRENT_OPERATION');
-      }
-      activeDeliveryLocks.add(localKey);
-      return async () => {
-        activeDeliveryLocks.delete(localKey);
-        try {
-          await redis.del(lockKey);
-        } catch (_) {}
-      };
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-      logger.warn({ err: err.message, deliveryId, operation }, `Redis ${operation} lock attempt failed, falling back to process-local lock`);
-    }
-  }
-
-  // 2. Process-local fallback lock
-  if (activeDeliveryLocks.has(localKey)) {
-    throw new AppError(`Another ${friendlyOp} operation is currently in progress for this shipment. Please wait.`, 409, 'CONCURRENT_OPERATION');
-  }
-  activeDeliveryLocks.add(localKey);
-  return async () => {
-    activeDeliveryLocks.delete(localKey);
-  };
+  return acquirePgAdvisoryLock(lockKey, {
+    conflictMessage: `Another ${friendlyOp} operation is currently in progress for this shipment. Please wait.`,
+    conflictStatus: 409,
+    conflictCode: 'CONCURRENT_OPERATION',
+  });
 };
 
-const acquirePickupLock = (deliveryId, ttlSeconds = 30) => acquireDeliveryLock(deliveryId, 'pickup', ttlSeconds);
+const acquirePickupLock = (deliveryId) => acquireDeliveryLock(deliveryId, 'pickup');
 
 
 export const deliveryService = {
@@ -409,7 +382,7 @@ export const deliveryService = {
       throw new AppError('No active pickup request found to cancel for this shipment', 400, 'NO_ACTIVE_PICKUP');
     }
 
-    // 3. Concurrency Protection (Distributed Redis + Process-Local)
+    // 3. Concurrency Protection (PostgreSQL Advisory Lock)
     const releaseLock = await acquirePickupLock(delivery.id);
 
     try {
@@ -649,7 +622,7 @@ export const deliveryService = {
       validatedTime = timeStr.length === 5 ? `${timeStr}:00` : timeStr;
     }
 
-    // 4. Concurrency Protection (Distributed Redis + Process-Local)
+    // 4. Concurrency Protection (PostgreSQL Advisory Lock)
     const releaseLock = await acquirePickupLock(delivery.id);
 
     try {
@@ -701,15 +674,15 @@ export const deliveryService = {
               }).catch(() => {});
 
               try {
-                const { reconciliationQueue } = await import('../jobs/reconciliation.job.js');
-                if (reconciliationQueue?.add) {
-                  await reconciliationQueue.add('reconcile-pickup', {
-                    deliveryId: delivery.id,
-                    pickupId: existingPickupId,
-                    reason: 'OLD_CANCEL_TIMEOUT'
-                  });
-                }
-              } catch (qErr) {}
+                const { enqueueReconciliationJob } = await import('../jobs/reconciliation.job.js');
+                await enqueueReconciliationJob('reconcile-pickup', {
+                  deliveryId: delivery.id,
+                  pickupId: existingPickupId,
+                  reason: 'OLD_CANCEL_TIMEOUT'
+                });
+              } catch (qErr) {
+                logger.warn({ err: qErr?.message, deliveryId: delivery.id }, 'Could not enqueue pickup reconciliation job');
+              }
 
               throw oldCancelErr;
             }
@@ -785,15 +758,15 @@ export const deliveryService = {
 
         if (newCreateErr.isAmbiguous) {
           try {
-            const { reconciliationQueue } = await import('../jobs/reconciliation.job.js');
-            if (reconciliationQueue?.add) {
-              await reconciliationQueue.add('reconcile-pickup', {
-                deliveryId: delivery.id,
-                sellerId: seller.id,
-                reason: 'NEW_CREATION_TIMEOUT'
-              });
-            }
-          } catch (qErr) {}
+            const { enqueueReconciliationJob } = await import('../jobs/reconciliation.job.js');
+            await enqueueReconciliationJob('reconcile-pickup', {
+              deliveryId: delivery.id,
+              sellerId: seller.id,
+              reason: 'NEW_CREATION_TIMEOUT'
+            });
+          } catch (qErr) {
+            logger.warn({ err: qErr?.message, deliveryId: delivery.id }, 'Could not enqueue pickup reconciliation job');
+          }
         }
 
         throw newCreateErr;
@@ -1002,16 +975,11 @@ export const deliveryService = {
     }
 
     const LOCK_KEY = `delhivery:shipping-label:lock:${delivery.trackingNumber}`;
-    let lockAcquired = false;
-    
-    const { redis } = await import('../../../config/redis.js');
-    if (redis && redis.isOpen) {
-      const setnx = await redis.set(LOCK_KEY, 'LOCKED', { NX: true, EX: 15 });
-      if (!setnx) {
-        throw new AppError('Shipping label generation is already in progress. Please try again in a few seconds.', 429, 'DELHIVERY_LABEL_RATE_LIMITED');
-      }
-      lockAcquired = true;
-    }
+    const releaseLabelLock = await acquirePgAdvisoryLock(LOCK_KEY, {
+      conflictMessage: 'Shipping label generation is already in progress. Please try again in a few seconds.',
+      conflictStatus: 429,
+      conflictCode: 'DELHIVERY_LABEL_RATE_LIMITED',
+    });
 
     try {
       const generatedUrl = await delhiveryShipmentService.generateShippingLabel(delivery.trackingNumber, pdfSize);
@@ -1030,9 +998,7 @@ export const deliveryService = {
         size: pdfSize || 'A4'
       };
     } finally {
-      if (lockAcquired && redis && redis.isOpen) {
-        await redis.del(LOCK_KEY);
-      }
+      await releaseLabelLock();
     }
   },
 
@@ -1719,14 +1685,12 @@ export const deliveryService = {
       }).catch(logErr => logger.error({ err: logErr.message }, 'Failed to record reconciliation integration log'));
 
       try {
-        const { reconciliationQueue } = await import('../jobs/reconciliation.job.js');
-        if (reconciliationQueue && typeof reconciliationQueue.add === 'function') {
-          await reconciliationQueue.add('reconcile-cancelled-shipment', {
-            deliveryId: delivery.id,
-            waybill: delivery.trackingNumber,
-            reason: 'POST_DELHIVERY_DB_SYNC_FAILED'
-          });
-        }
+        const { enqueueReconciliationJob } = await import('../jobs/reconciliation.job.js');
+        await enqueueReconciliationJob('reconcile-cancelled-shipment', {
+          deliveryId: delivery.id,
+          waybill: delivery.trackingNumber,
+          reason: 'POST_DELHIVERY_DB_SYNC_FAILED'
+        });
       } catch (queueErr) {
         logger.warn({ err: queueErr.message }, 'Could not add to reconciliation queue');
       }
@@ -2069,15 +2033,13 @@ export const deliveryService = {
       }).catch(logErr => logger.error({ err: logErr.message }, 'Failed to record reconciliation integration log'));
 
       try {
-        const { reconciliationQueue } = await import('../jobs/reconciliation.job.js');
-        if (reconciliationQueue && typeof reconciliationQueue.add === 'function') {
-          await reconciliationQueue.add('reconcile-edited-shipment', {
-            deliveryId: delivery.id,
-            waybill: delivery.trackingNumber,
-            reason: 'POST_DELHIVERY_DB_SYNC_FAILED',
-            updatedFields: auditFields
-          });
-        }
+        const { enqueueReconciliationJob } = await import('../jobs/reconciliation.job.js');
+        await enqueueReconciliationJob('reconcile-edited-shipment', {
+          deliveryId: delivery.id,
+          waybill: delivery.trackingNumber,
+          reason: 'POST_DELHIVERY_DB_SYNC_FAILED',
+          updatedFields: auditFields
+        });
       } catch (queueErr) {
         logger.warn({ err: queueErr.message }, 'Could not add to reconciliation queue');
       }
@@ -2561,15 +2523,13 @@ export const deliveryService = {
       }).catch(() => {});
 
       try {
-        const { reconciliationQueue } = await import('../jobs/reconciliation.job.js');
-        if (reconciliationQueue && typeof reconciliationQueue.add === 'function') {
-          await reconciliationQueue.add('reconcile-cancelled-shipment', {
-            deliveryId: delivery.id,
-            orderId: delivery.orderId,
-            waybill,
-            reason: 'POST_DELHIVERY_DB_SYNC_FAILED'
-          });
-        }
+        const { enqueueReconciliationJob } = await import('../jobs/reconciliation.job.js');
+        await enqueueReconciliationJob('reconcile-cancelled-shipment', {
+          deliveryId: delivery.id,
+          orderId: delivery.orderId,
+          waybill,
+          reason: 'POST_DELHIVERY_DB_SYNC_FAILED'
+        });
       } catch (queueErr) {
         logger.warn({ err: queueErr.message }, 'Could not add cancelled shipment to reconciliation queue');
       }
@@ -2622,7 +2582,7 @@ export const deliveryService = {
   /**
    * E-Waybill Update API
    * Updates forward or return e-waybill associated with a manifested delivery.
-   * Locking: Full operation covered by Redis/distributed lock.
+   * Locking: Full operation covered by PostgreSQL advisory lock.
    * Idempotency: Detects sequential duplicate submissions and returns early.
    * State Machine: Validated against Cravo domain boundaries.
    * Invariants: No change to AWB, inventory, order status, delivery status, stock, payment, or DeliveryTrackingEvent.
@@ -2680,9 +2640,9 @@ export const deliveryService = {
       throw new AppError('Delivery record not found', 404, 'DELIVERY_NOT_FOUND');
     }
 
-    // 2. Redis Distributed Lock covering COMPLETE operation:
+    // 2. PostgreSQL Advisory Lock covering COMPLETE operation:
     // load → validate → external update → local persistence → audit
-    const releaseLock = await acquireDeliveryLock(delivery.id, 'ewaybill', 30);
+    const releaseLock = await acquireDeliveryLock(delivery.id, 'ewaybill');
 
     try {
       // Re-fetch delivery within the lock to ensure fresh state
@@ -2818,20 +2778,18 @@ export const deliveryService = {
           }).catch(() => {});
 
           try {
-            const { reconciliationQueue } = await import('../jobs/reconciliation.job.js');
-            if (reconciliationQueue && typeof reconciliationQueue.add === 'function') {
-              await reconciliationQueue.add('reconcile-ewaybill', {
-                deliveryId: currentDelivery.id,
-                orderId: currentDelivery.orderId,
-                waybill,
-                dcn: rawDcn,
-                ewbn: rawEwbn,
-                flow,
-                reason: 'AMBIGUOUS_TIMEOUT'
-              });
-            }
+            const { enqueueReconciliationJob } = await import('../jobs/reconciliation.job.js');
+            await enqueueReconciliationJob('reconcile-ewaybill', {
+              deliveryId: currentDelivery.id,
+              orderId: currentDelivery.orderId,
+              waybill,
+              dcn: rawDcn,
+              ewbn: rawEwbn,
+              flow,
+              reason: 'AMBIGUOUS_TIMEOUT'
+            });
           } catch (queueErr) {
-            logger.warn({ err: queueErr.message }, 'Failed to enqueue ambiguous ewaybill update to reconciliationQueue');
+            logger.warn({ err: queueErr.message }, 'Failed to enqueue ambiguous ewaybill update reconciliation job');
           }
         }
         throw delhiveryError;
@@ -2934,20 +2892,18 @@ export const deliveryService = {
         }).catch(() => {});
 
         try {
-          const { reconciliationQueue } = await import('../jobs/reconciliation.job.js');
-          if (reconciliationQueue && typeof reconciliationQueue.add === 'function') {
-            await reconciliationQueue.add('reconcile-ewaybill', {
-              deliveryId: currentDelivery.id,
-              orderId: currentDelivery.orderId,
-              waybill,
-              dcn: rawDcn,
-              ewbn: rawEwbn,
-              flow,
-              reason: 'POST_DELHIVERY_DB_SYNC_FAILED'
-            });
-          }
+          const { enqueueReconciliationJob } = await import('../jobs/reconciliation.job.js');
+          await enqueueReconciliationJob('reconcile-ewaybill', {
+            deliveryId: currentDelivery.id,
+            orderId: currentDelivery.orderId,
+            waybill,
+            dcn: rawDcn,
+            ewbn: rawEwbn,
+            flow,
+            reason: 'POST_DELHIVERY_DB_SYNC_FAILED'
+          });
         } catch (queueErr) {
-          logger.warn({ err: queueErr.message }, 'Failed to enqueue to reconciliationQueue');
+          logger.warn({ err: queueErr.message }, 'Failed to enqueue ewaybill reconciliation job');
         }
 
         const syncErr = new AppError(

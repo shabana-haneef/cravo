@@ -1,15 +1,12 @@
 import prisma from '../../../lib/prisma.js';
-import { redis } from '../../../config/redis.js';
 import { logger } from '../../../shared/services/logger.js';
 import { AppError } from '../../../shared/errors/AppError.js';
 import { delhiveryShipmentService } from './delhiveryShipmentService.js';
+import { checkSlidingRateLimit } from '../../../shared/utils/rateLimiter.js';
 
 const RATE_LIMIT_WINDOW_SECONDS = 300; // 5 minutes
 const MAX_REQUESTS_PER_WINDOW = 5;
-const RATE_LIMIT_REDIS_KEY = 'delhivery:waybill:rate_limit';
-
-// In-memory sliding window fallback when Redis is unavailable or during tests
-const inMemoryTimestamps = [];
+const RATE_LIMIT_KEY = 'delhivery:waybill:rate_limit';
 
 /**
  * Validates count parameter according to Delhivery Bulk Waybill specification
@@ -50,44 +47,12 @@ export function validateWaybillCount(count) {
  * Checks and updates rate limit (5 requests / 5 minutes)
  */
 async function checkRateLimit() {
-  const now = Date.now();
-  const windowStart = now - RATE_LIMIT_WINDOW_SECONDS * 1000;
-
-  if (redis && redis.isOpen) {
-    try {
-      // Remove timestamps older than window
-      await redis.zRemRangeByScore(RATE_LIMIT_REDIS_KEY, 0, windowStart);
-      const currentCount = await redis.zCard(RATE_LIMIT_REDIS_KEY);
-
-      if (currentCount >= MAX_REQUESTS_PER_WINDOW) {
-        throw new AppError(
-          'Delhivery Bulk Waybill API rate limit reached (maximum 5 requests per 5 minutes). Please wait before fetching more waybills.',
-          429
-        );
-      }
-
-      await redis.zAdd(RATE_LIMIT_REDIS_KEY, { score: now, value: `${now}:${Math.random().toString(36).slice(2, 6)}` });
-      await redis.expire(RATE_LIMIT_REDIS_KEY, RATE_LIMIT_WINDOW_SECONDS);
-      return;
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-      logger.warn({ err: err.message }, 'Redis rate limit check failed, using in-memory fallback');
-    }
-  }
-
-  // In-memory sliding window
-  while (inMemoryTimestamps.length > 0 && inMemoryTimestamps[0] < windowStart) {
-    inMemoryTimestamps.shift();
-  }
-
-  if (inMemoryTimestamps.length >= MAX_REQUESTS_PER_WINDOW) {
-    throw new AppError(
-      'Delhivery Bulk Waybill API rate limit reached (maximum 5 requests per 5 minutes). Please wait before fetching more waybills.',
-      429
-    );
-  }
-
-  inMemoryTimestamps.push(now);
+  await checkSlidingRateLimit(
+    RATE_LIMIT_KEY,
+    MAX_REQUESTS_PER_WINDOW,
+    RATE_LIMIT_WINDOW_SECONDS,
+    'Delhivery Bulk Waybill API rate limit reached (maximum 5 requests per 5 minutes). Please wait before fetching more waybills.'
+  );
 }
 
 /**

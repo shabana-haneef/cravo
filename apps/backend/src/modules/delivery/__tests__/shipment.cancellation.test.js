@@ -6,21 +6,6 @@ import { AppError } from '../../../shared/errors/AppError.js';
 process.env.DELHIVERY_API_TOKEN = 'test_delhivery_token_cancel';
 process.env.DELHIVERY_ENV = 'prod';
 
-// Mock Redis
-const mockRedis = {
-  isOpen: true,
-  get: jest.fn(),
-  setEx: jest.fn(),
-  on: jest.fn(),
-  duplicate: jest.fn().mockReturnValue({ on: jest.fn() })
-};
-
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: mockRedis,
-  pubClient: mockRedis,
-  subClient: mockRedis
-}));
-
 // Mock logger
 await jest.unstable_mockModule('../../../shared/services/logger.js', () => ({
   logger: {
@@ -56,13 +41,11 @@ await jest.unstable_mockModule('../../admin/services/orderSettings.service.js', 
   orderSettingsService: mockOrderSettingsService
 }));
 
-// Mock reconciliationQueue
-const mockReconciliationQueue = {
-  add: jest.fn().mockResolvedValue({})
-};
+// Mock reconciliation enqueue
+const mockEnqueueReconciliationJob = jest.fn().mockResolvedValue({});
 
 await jest.unstable_mockModule('../jobs/reconciliation.job.js', () => ({
-  reconciliationQueue: mockReconciliationQueue
+  enqueueReconciliationJob: mockEnqueueReconciliationJob
 }));
 
 // Mock prisma
@@ -488,7 +471,7 @@ describe('Delhivery Shipment Cancellation API (POST /api/p/edit with cancellatio
         })
       });
 
-      expect(mockReconciliationQueue.add).toHaveBeenCalledWith(
+      expect(mockEnqueueReconciliationJob).toHaveBeenCalledWith(
         'reconcile-cancelled-shipment',
         expect.objectContaining({
           waybill: '56047210000571',

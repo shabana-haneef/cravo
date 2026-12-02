@@ -1,10 +1,13 @@
 import crypto from "crypto";
-import { redis } from "../../../config/redis.js";
+import prisma from "../../../lib/prisma.js";
 import { hashPassword, comparePassword } from "../../../shared/utils/password.js";
 
+const MAX_OTP_ATTEMPTS = 5;
+
 /**
- * Reusable OTP utility for any domain-specific OTP flows 
- * (email verification, password reset, 2FA, etc.)
+ * Reusable OTP utility for domain-specific OTP flows
+ * (email verification, password reset, seller bank updates).
+ * Backed by PostgreSQL via Prisma (`OtpToken`).
  */
 export const otpService = {
   /**
@@ -16,43 +19,88 @@ export const otpService = {
   },
 
   /**
-   * Hashes the plain OTP securely for DB/Redis storage
+   * Hashes the plain OTP securely for DB storage
    */
   async hashOtp(plainOtp) {
     return hashPassword(plainOtp);
   },
 
   /**
-   * Stores the hashed OTP in Redis under a specific key
-   * @param {string} key - Redis key (e.g., 'password-reset:USER_ID')
-   * @param {string} hashedOtp - The encrypted OTP
+   * Stores the hashed OTP in PostgreSQL under a specific key
+   * @param {string} key - Unique OTP key (e.g., 'password-reset:USER_ID')
+   * @param {string} hashedOtp - The hashed OTP
    * @param {number} ttlSeconds - Time-To-Live in seconds (Default 10 mins)
    */
   async saveOtp(key, hashedOtp, ttlSeconds = 600) {
-    await redis.set(key, hashedOtp, { EX: ttlSeconds });
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+    await prisma.otpToken.upsert({
+      where: { key },
+      update: {
+        otpHash: hashedOtp,
+        expiresAt,
+        attempts: 0,
+      },
+      create: {
+        key,
+        otpHash: hashedOtp,
+        expiresAt,
+        attempts: 0,
+      },
+    });
   },
 
   /**
-   * Validates the provided plain-text OTP against the stored hash in Redis
-   * @param {string} key - Redis key where the hash is stored
+   * Validates the provided plain-text OTP against the stored hash in PostgreSQL.
+   * Enforces expiry, max attempts, and atomic one-time consumption.
+   * @param {string} key - Unique OTP key
    * @param {string} plainOtp - The OTP provided by the user
    * @returns {Promise<boolean>} True if valid, false otherwise
    */
   async verifyOtp(key, plainOtp) {
-    const storedHash = await redis.get(key);
+    return prisma.$transaction(async (tx) => {
+      const record = await tx.otpToken.findUnique({ where: { key } });
 
-    if (!storedHash) {
-      return false; // Expired or doesn't exist
-    }
+      if (!record) {
+        return false;
+      }
 
-    return comparePassword(plainOtp, storedHash);
+      const now = new Date();
+      if (record.expiresAt <= now) {
+        await tx.otpToken.deleteMany({ where: { id: record.id } });
+        return false;
+      }
+
+      if (record.attempts >= MAX_OTP_ATTEMPTS) {
+        return false;
+      }
+
+      const isValid = await comparePassword(plainOtp, record.otpHash);
+      if (!isValid) {
+        await tx.otpToken.updateMany({
+          where: { id: record.id, otpHash: record.otpHash },
+          data: { attempts: { increment: 1 } },
+        });
+        return false;
+      }
+
+      // Atomic one-time consumption prevents concurrent verification races
+      const consumed = await tx.otpToken.deleteMany({
+        where: {
+          id: record.id,
+          otpHash: record.otpHash,
+          expiresAt: { gt: now },
+        },
+      });
+
+      return consumed.count === 1;
+    });
   },
 
   /**
-   * Deletes the OTP from Redis
-   * @param {string} key 
+   * Deletes the OTP from PostgreSQL (safe no-op if already consumed)
+   * @param {string} key
    */
   async deleteOtp(key) {
-    await redis.del(key);
-  }
+    await prisma.otpToken.deleteMany({ where: { key } });
+  },
 };

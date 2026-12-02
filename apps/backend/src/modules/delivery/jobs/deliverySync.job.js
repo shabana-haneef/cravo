@@ -5,12 +5,67 @@ import { deliverySettingsService } from '../../admin/services/deliverySettings.s
 import { delhiveryShipmentService } from '../services/delhiveryShipmentService.js';
 import prisma from '../../../lib/prisma.js';
 import { logger } from '../../../shared/services/logger.js';
-import { createQueue, createWorker } from '../../../shared/utils/queue.manager.js';
+import { acquirePgAdvisoryLock } from '../../../shared/utils/pgAdvisoryLock.js';
+import { registerJobHandler } from '../../../shared/jobs/jobRegistry.js';
+import { backgroundJobService } from '../../../shared/jobs/backgroundJob.service.js';
 
-export const deliverySyncQueue = createQueue('deliverySync');
+export const DELIVERY_SYNC_JOB_TYPE = 'sync-deliveries';
+const DELIVERY_SYNC_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes (*/30 * * * *)
 
-export const initDeliverySyncWorker = () => {
-  createWorker('deliverySync', async (job) => {
+let scheduleTimer = null;
+
+async function ensureScheduledDeliverySyncJob({ delayMs = 0 } = {}) {
+  let releaseScheduleLock = null;
+  try {
+    releaseScheduleLock = await acquirePgAdvisoryLock('schedule:sync-deliveries', {
+      conflictMessage: 'Delivery sync scheduling already in progress.',
+      conflictStatus: 409,
+      conflictCode: 'CONCURRENT_OPERATION',
+    });
+  } catch (err) {
+    if (err?.errorCode === 'CONCURRENT_OPERATION') return;
+    logger.warn({ err: err?.message }, '[DeliverySyncWorker] Could not acquire schedule lock');
+    return;
+  }
+
+  try {
+    const existing = await prisma.backgroundJob.findFirst({
+      where: {
+        type: DELIVERY_SYNC_JOB_TYPE,
+        status: { in: ['PENDING', 'PROCESSING'] },
+      },
+      select: { id: true },
+    });
+
+    if (!existing) {
+      await backgroundJobService.enqueue(
+        DELIVERY_SYNC_JOB_TYPE,
+        {},
+        { delayMs, maxAttempts: 3 }
+      );
+    }
+  } finally {
+    await releaseScheduleLock();
+  }
+}
+
+export async function runDeliverySyncJob() {
+  let releaseRunLock = null;
+  try {
+    releaseRunLock = await acquirePgAdvisoryLock('job:sync-deliveries', {
+      conflictMessage: 'Delivery sync run already in progress.',
+      conflictStatus: 409,
+      conflictCode: 'CONCURRENT_OPERATION',
+    });
+  } catch (err) {
+    if (err?.errorCode === 'CONCURRENT_OPERATION') {
+      logger.info('[DeliverySyncWorker] Overlapping delivery sync run skipped (lock held)');
+      return { skipped: true };
+    }
+    throw err;
+  }
+
+  try {
     try {
       const settings = await deliverySettingsService.get();
       if (!settings.autoSyncTracking) {
@@ -83,13 +138,45 @@ export const initDeliverySyncWorker = () => {
       logger.error({ err: error.message }, '[DeliverySyncWorker] Delivery sync job failed');
       throw error;
     }
+  } finally {
+    await releaseRunLock();
+  }
+}
+
+registerJobHandler(DELIVERY_SYNC_JOB_TYPE, async () => {
+  const result = await runDeliverySyncJob();
+  await ensureScheduledDeliverySyncJob({ delayMs: DELIVERY_SYNC_INTERVAL_MS }).catch((err) => {
+    logger.warn({ err: err?.message }, '[DeliverySyncWorker] Failed to schedule next run');
+  });
+  return result;
+});
+
+export const initDeliverySyncWorker = () => {
+  if (process.env.NODE_ENV === 'test') {
+    return;
+  }
+
+  ensureScheduledDeliverySyncJob({ delayMs: 0 }).catch((err) => {
+    logger.error({ err: err?.message }, 'Failed to schedule initial delivery sync job');
   });
 
-  // Add the repeatable job (runs every 30 minutes)
-  deliverySyncQueue.add('sync-deliveries', {}, {
-    repeat: { pattern: '*/30 * * * *' },
-    jobId: 'repeat-delivery-sync'
-  }).catch(err => logger.error({ err }, 'Failed to schedule delivery sync job'));
+  if (!scheduleTimer) {
+    scheduleTimer = setInterval(() => {
+      ensureScheduledDeliverySyncJob({ delayMs: 0 }).catch((err) => {
+        logger.error({ err: err?.message }, 'Failed to verify scheduled delivery sync job');
+      });
+    }, DELIVERY_SYNC_INTERVAL_MS);
+    if (typeof scheduleTimer.unref === 'function') {
+      scheduleTimer.unref();
+    }
+  }
 
-  logger.info('[DeliverySyncWorker] Worker initialized and repeatable job scheduled.');
+  logger.info('[DeliverySyncWorker] 30-minute schedule active.');
+};
+
+export const stopDeliverySyncScheduler = () => {
+  if (scheduleTimer) {
+    clearInterval(scheduleTimer);
+    scheduleTimer = null;
+  }
 };

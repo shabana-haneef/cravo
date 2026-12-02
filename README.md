@@ -23,15 +23,14 @@ Cravo is a full-stack, multi-tenant hyper-local e-commerce platform that seamles
                                   ┌──────────────────────┐
                                   │   Node.js / Express  │
                                   │   Backend API (v1)   │
-                                  └─┬───┬─────┬──────┬───┘
-                                    │   │     │      │
-           ┌────────────────────────┘   │     │      └────────────────────────┐
-           ▼                            ▼     ▼                               ▼
-  ┌─────────────────┐        ┌─────────────┐  ┌──────────────────┐  ┌──────────────────┐
-  │ PostgreSQL (DB) │        │ Redis Store │  │ BullMQ Queue     │  │ Socket.io Engine │
-  │ (Prisma ORM)    │        │ Rate-Limit /│  │ Workers (Jobs)   │  │ (Redis Adapter)  │
-  └─────────────────┘        │ PubSub/Cache│  └──────────────────┘  └──────────────────┘
-                             └─────────────┘
+                                  └─┬────────┬─────────┬─┘
+                                    │        │         │
+           ┌────────────────────────┘        │         └────────────────────────┐
+           ▼                                 ▼                                  ▼
+  ┌─────────────────┐             ┌──────────────────────┐           ┌──────────────────┐
+  │ PostgreSQL (DB) │             │ BackgroundJob        │           │ Socket.io Engine │
+  │ (Prisma ORM)    │             │ Workers (PostgreSQL) │           │ (In-Process)     │
+  └─────────────────┘             └──────────────────────┘           └──────────────────┘
                                                       │
                                                       ▼
                                        ┌────────────────────────────┐
@@ -65,17 +64,16 @@ Cravo is a full-stack, multi-tenant hyper-local e-commerce platform that seamles
 - **Runtime Environment**: Node.js ES Modules (`"type": "module"`).
 - **Core Web Framework**: Express 5 (`express@^5.2.1`).
 - **Database & ORM**: PostgreSQL 15 accessed via Prisma ORM (`@prisma/client`).
-- **Cache & In-Memory Store**: Redis (`redis@^6.0.0`) used for:
-  - Distributed Rate Limiting (`express-rate-limit` + `rate-limit-redis`).
-  - Token blacklisting and session management.
-  - Socket.io Redis Adapter for multi-instance event scaling.
-- **Background Tasks & Queue Management**: BullMQ powered by Redis for background processing:
+- **Rate Limiting, Caching & Locking**:
+  - Process-local rate limiting (`express-rate-limit` in-memory store) and bounded in-memory TTL caches.
+  - PostgreSQL advisory locks (`pg_try_advisory_lock`) for cross-instance coordination.
+- **Background Tasks & Queue Management**: PostgreSQL-backed `BackgroundJob` queue (`FOR UPDATE SKIP LOCKED`) and shared worker:
   - **Delhivery Sync Worker**: Shipping status polling and synchronization.
   - **Order Maintenance Worker**: Auto-expiring unpaid orders.
   - **Campaign Expiry Worker**: Managing dynamic seller promotion windows.
-  - **Sitemap Worker**: Generating SEO sitemaps asynchronously.
-  - Built-in Queue Dashboard via `@bull-board/express` at `/api/admin/queues`.
-- **Real-Time Communication**: Socket.io (`socket.io@^4.8.3`) with Redis Pub/Sub adapter.
+  - **Reconciliation Worker**: Periodic and event-triggered delivery/waybill reconciliation.
+  - **Sitemap Timer**: Per-instance daily refresh of local sitemap cache.
+- **Real-Time Communication**: Socket.io (`socket.io@^4.8.3`).
 - **Logging & Monitoring**: `pino` & `pino-pretty` structured logger with HTTP request middleware.
 - **API Documentation**: Interactive Swagger UI at `/api-docs`.
 
@@ -90,9 +88,9 @@ Cravo is a full-stack, multi-tenant hyper-local e-commerce platform that seamles
 ---
 
 ### 4. **Infrastructure & Deployment**
-- **Docker Compose**: Orchestrates 4 isolated services (`cravo_frontend`, `cravo_backend`, `cravo_postgres`, `cravo_redis`).
-- **Nginx Web Server**: Multi-stage production frontend Docker image serving static assets via Nginx on port 8080 (mapped to port 80).
-- **Process Management**: PM2 zero-downtime deployment support (`process.send('ready')`).
+- **Direct VPS Execution**: Node.js backend API + Vite-built React static frontend.
+- **Nginx Web Server**: Configured directly on the VPS to serve the compiled frontend (`apps/frontend/dist`) and proxy API/WebSocket traffic.
+- **Process Management**: PM2 zero-downtime deployment support (`apps/backend/ecosystem.config.cjs`, `process.send('ready')`).
 
 ---
 
@@ -109,7 +107,8 @@ cravo/
 │   │   │   ├── modules/       # Domain modules (auth, orders, products, sellers...)
 │   │   │   ├── routes/        # Router registrations
 │   │   │   └── shared/        # Middlewares, utils, and queue managers
-│   │   └── Dockerfile
+│   │   ├── ecosystem.config.cjs # PM2 process manager configuration
+│   │   └── package.json
 │   └── frontend/              # React 19 + Vite SPA
 │       ├── src/
 │       │   ├── components/    # Common UI components
@@ -117,10 +116,8 @@ cravo/
 │       │   ├── hooks/         # Custom React hooks
 │       │   ├── lib/           # Axios & socket clients
 │       │   └── store/         # Zustand global stores
-│       ├── Dockerfile
-│       └── nginx.conf
-├── docker-compose.yml         # Full-stack multi-container Docker compose config
-└── package.json               # Root scripts for monorepo development
+│       └── package.json
+└── .github/workflows/ci-cd.yml # CI/CD pipeline for testing & VPS deployment
 ```
 
 ---
@@ -130,7 +127,7 @@ cravo/
 When an API request hits the backend (e.g., `POST /api/v1/orders/checkout`), it follows this strict pipeline:
 
 1. **Helmet & CORS**: Secures HTTP headers and enforces cross-origin policies.
-2. **Rate Limiter (`rateLimit.middleware.js`)**: Checks Redis to ensure the IP hasn't exceeded the API threshold.
+2. **Rate Limiter (`rateLimit.middleware.js`)**: Checks in-memory rate-limit counters to ensure the IP hasn't exceeded the API threshold.
 3. **Auth Middleware (`auth.middleware.js`)**: 
    - Extracts the JWT from the `Authorization: Bearer <token>` header.
    - Verifies the signature.
@@ -191,14 +188,13 @@ sequenceDiagram
 5. It creates a `PENDING` refund in the DB.
 6. It calls the Razorpay API. If the network drops, the `catch` block intercepts it, leaving the record `PENDING` rather than `FAILED`. Webhooks eventually arrive to reconcile it securely.
 
-### 4.4 Background Jobs (BullMQ)
-**Goal**: Offload slow tasks (Email, Logistics polling, Heavy analytics) from the main API thread.
+### 4.4 Background Jobs (PostgreSQL BackgroundJob)
+**Goal**: Offload slow or periodic tasks (Logistics polling, Reconciliation, Order/Campaign maintenance) from the main API thread with durable persistence.
 
 **Working**:
-- When an order is placed, `order.service.js` calls `QueueManager.getQueue('notifications').add(...)`.
-- Redis stores the job.
-- A separate BullMQ worker process (running natively within the server or as a sidecar) picks up the job.
-- **Example**: The `notification.job.js` worker processes the payload, calls the Resend API to send an email, and marks the job as `COMPLETED`. Retries are handled natively by BullMQ if Resend times out.
+- Producers call `backgroundJobService.enqueue(...)` to persist a job row in the PostgreSQL `BackgroundJob` table.
+- A shared worker (`backgroundJob.worker.js`) polls PostgreSQL using `FOR UPDATE SKIP LOCKED` and dispatches registered handlers via `jobRegistry.js`, using PostgreSQL advisory locks where cross-instance exclusivity is required.
+- Failed jobs remain visible in `BackgroundJob` (`status`, `attempts`, `lastError`) and are retried according to their configured retry policy.
 
 ### 4.5 Real-time Notifications (Socket.io)
 **Goal**: Push alerts to sellers and buyers without them refreshing the page.
@@ -217,10 +213,10 @@ sequenceDiagram
 
 ### Prerequisites
 - Node.js (v20+) & npm
-- Docker & Docker Compose (optional, for containerized execution)
-- PostgreSQL 15+ & Redis 7+ (if running locally without Docker)
+- PostgreSQL 15+
+- PM2 (`npm install -g pm2`) and Nginx (for production VPS deployment)
 
-### Running with Docker Compose (Recommended)
+### Local Development Setup
 
 1. Clone the repository:
    ```bash
@@ -228,19 +224,50 @@ sequenceDiagram
    cd cravo
    ```
 
-2. Setup environment variables:
-   Copy `.env` variables into `apps/backend/.env` and `apps/frontend/.env`.
+2. Setup environment variables outside version control:
+   Configure `apps/backend/.env` (database, JWT, Cloudinary, Razorpay, Resend, Delhivery) and `apps/frontend/.env` (`VITE_*` variables).
 
-3. Launch all services:
+3. Setup & run the Backend (`apps/backend`):
    ```bash
-   docker-compose up --build -d
+   cd apps/backend
+   npm ci
+   npx prisma generate
+   npx prisma migrate deploy
+   npm run dev
    ```
 
-4. Access the applications:
-   - **Frontend App**: `http://localhost`
+4. Setup & run the Frontend (`apps/frontend`):
+   ```bash
+   cd apps/frontend
+   npm ci
+   npm run dev
+   ```
+
+### Production VPS Deployment (Non-Docker)
+
+1. **Backend**:
+   ```bash
+   cd apps/backend
+   npm ci --omit=dev
+   npx prisma generate
+   npx prisma migrate deploy
+   pm2 start ecosystem.config.cjs
+   ```
+   *(Ensure `apps/backend/.env` is present on the VPS and `ecosystem.config.cjs` points to `src/server.js` if you want `server.js` lifecycle/PM2 ready signals.)*
+
+2. **Frontend**:
+   ```bash
+   cd apps/frontend
+   npm ci
+   npm run build
+   ```
+   Serve the generated `apps/frontend/dist` directory with Nginx; Nginx, domain, SSL/TLS, SPA routing, and reverse-proxy rules (`/api` and `/socket.io` to the backend port) are configured directly on the VPS.
+
+3. **Verify endpoints**:
+   - **Frontend App**: `http://localhost` (via Nginx)
    - **Backend API**: `http://localhost:5000`
+   - **Health / Readiness**: `http://localhost:5000/health` and `http://localhost:5000/ready`
    - **Swagger API Docs**: `http://localhost:5000/api-docs`
-   - **BullMQ Admin Dashboard**: `http://localhost:5000/api/admin/queues`
 
 ---
 

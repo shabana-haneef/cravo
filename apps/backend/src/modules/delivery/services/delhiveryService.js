@@ -1,7 +1,6 @@
 import axios from 'axios';
 import { logger } from '../../../shared/services/logger.js';
 import { AppError } from '../../../shared/errors/AppError.js';
-import { redis } from '../../../config/redis.js';
 
 // Dynamic helpers — read process.env at call time (after dotenv has loaded)
 const getToken = () => process.env.DELHIVERY_API_TOKEN || process.env.DELHIVERY_API_KEY;
@@ -29,12 +28,42 @@ const createDelhiveryClient = () => {
   return client;
 };
 
-// Fallback in-memory cache for pincode serviceability
+// Process-local in-memory cache for pincode serviceability
 const memoryCache = new Map();
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // Cache for 24 hours
+const MAX_SERVICEABILITY_CACHE_ENTRIES = 5000;
+
+const getCachedServiceability = (key) => {
+  const entry = memoryCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp >= CACHE_TTL_MS) {
+    memoryCache.delete(key);
+    return null;
+  }
+  return entry.data;
+};
+
+const setCachedServiceability = (key, data) => {
+  const now = Date.now();
+  if (!memoryCache.has(key) && memoryCache.size >= MAX_SERVICEABILITY_CACHE_ENTRIES) {
+    for (const [k, entry] of memoryCache.entries()) {
+      if (now - entry.timestamp >= CACHE_TTL_MS) {
+        memoryCache.delete(k);
+      }
+    }
+    if (memoryCache.size >= MAX_SERVICEABILITY_CACHE_ENTRIES) {
+      const oldestKey = memoryCache.keys().next().value;
+      if (oldestKey !== undefined) memoryCache.delete(oldestKey);
+    }
+  }
+  memoryCache.set(key, { timestamp: now, data });
+};
 
 // In-flight request deduplication map
 const inFlightRequests = new Map();
+
+// Process-local sliding window timestamps for shipping-cost rate limiting (50 requests / 5 minutes)
+const shippingCostRateLimitTimestamps = [];
 
 export const delhiveryService = {
   /**
@@ -119,29 +148,14 @@ export const delhiveryService = {
       throw new AppError("Invalid product type. Supported types are 'B2C' and 'Heavy'.", 400, 'INVALID_PRODUCT_TYPE');
     }
 
-    // 3. Isolated Cache Keys (strictly prevents B2C and Heavy cache collisions)
-    const cacheKey = `delhivery:serviceability:${standardProductType.toLowerCase()}:${normalizedPincode}`;
+    // 3. Isolated Cache Key (strictly prevents B2C and Heavy cache collisions)
     const memoryKey = `${standardProductType.toLowerCase()}:${normalizedPincode}`;
 
-    // 4. Check Redis Cache
-    try {
-      if (redis && redis.isOpen) {
-        const cachedValue = await redis.get(cacheKey);
-        if (cachedValue) {
-          logger.info({ pincode: normalizedPincode, serviceType, productType: standardProductType }, 'Delhivery serviceability cache hit (Redis)');
-          const parsed = JSON.parse(cachedValue);
-          return { ...parsed, cached: true };
-        }
-      }
-    } catch (err) {
-      logger.warn({ err: err.message }, 'Failed to read from Redis cache, falling back.');
-    }
-
-    // 5. Check in-memory fallback cache
-    const localCached = memoryCache.get(memoryKey);
-    if (localCached && (Date.now() - localCached.timestamp < CACHE_TTL_MS)) {
+    // 4. Check in-memory cache
+    const localCached = getCachedServiceability(memoryKey);
+    if (localCached) {
       logger.info({ pincode: normalizedPincode, serviceType, productType: standardProductType }, 'Delhivery serviceability cache hit (Memory)');
-      return { ...localCached.data, cached: true };
+      return { ...localCached, cached: true };
     }
 
     // 6. In-flight request deduplication to prevent hammering Delhivery with concurrent requests
@@ -217,20 +231,8 @@ export const delhiveryService = {
           if (pinInfo.district) resultData.district = pinInfo.district;
         }
 
-        // 9. Save to Redis Cache (24 hours TTL)
-        try {
-          if (redis && redis.isOpen) {
-            await redis.setEx(cacheKey, 86400, JSON.stringify(resultData));
-          }
-        } catch (err) {
-          logger.warn({ err: err.message }, 'Failed to write to Redis cache.');
-        }
-
-        // 10. Save to in-memory fallback cache
-        memoryCache.set(memoryKey, {
-          timestamp: Date.now(),
-          data: resultData
-        });
+        // 9. Save to bounded in-memory cache (24 hours TTL)
+        setCachedServiceability(memoryKey, resultData);
 
         logger.info({
           pincode: normalizedPincode,
@@ -321,27 +323,21 @@ export const delhiveryService = {
       throw new AppError('Weight must be a positive integer in grams.', 400, 'INVALID_WEIGHT');
     }
 
-    // 2. Redis Rate Limiting (50 requests / 5 minutes)
-    const RATE_LIMIT_KEY = 'delhivery:shipping-cost:rate_limit';
-    const RATE_LIMIT_WINDOW_SECONDS = 300;
+    // 2. Process-local Sliding Window Rate Limiting (50 requests / 5 minutes)
+    const RATE_LIMIT_WINDOW_MS = 300 * 1000;
     const MAX_REQUESTS = 50;
+    const now = Date.now();
+    const windowStart = now - RATE_LIMIT_WINDOW_MS;
 
-    if (redis && redis.isOpen) {
-      try {
-        const now = Date.now();
-        const windowStart = now - RATE_LIMIT_WINDOW_SECONDS * 1000;
-        await redis.zRemRangeByScore(RATE_LIMIT_KEY, 0, windowStart);
-        const currentCount = await redis.zCard(RATE_LIMIT_KEY);
-        if (currentCount >= MAX_REQUESTS) {
-          throw new AppError('Delhivery rate calculation rate limit exceeded.', 429, 'DELHIVERY_RATE_LIMITED');
-        }
-        await redis.zAdd(RATE_LIMIT_KEY, { score: now, value: `${now}:${Math.random().toString(36).slice(2, 6)}` });
-        await redis.expire(RATE_LIMIT_KEY, RATE_LIMIT_WINDOW_SECONDS);
-      } catch (err) {
-        if (err instanceof AppError) throw err;
-        logger.warn({ err: err.message }, 'Redis rate limit check failed for shipping cost');
-      }
+    while (shippingCostRateLimitTimestamps.length > 0 && shippingCostRateLimitTimestamps[0] <= windowStart) {
+      shippingCostRateLimitTimestamps.shift();
     }
+
+    if (shippingCostRateLimitTimestamps.length >= MAX_REQUESTS) {
+      throw new AppError('Delhivery rate calculation rate limit exceeded.', 429, 'DELHIVERY_RATE_LIMITED');
+    }
+
+    shippingCostRateLimitTimestamps.push(now);
 
     // 3. Environment Check
     const token = getToken();

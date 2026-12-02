@@ -1,30 +1,26 @@
 import { createServer } from 'http';
 
 import { env } from './config/env.js';
-import { redis, pubClient, subClient } from './config/redis.js';
 import { prisma } from './config/prisma.js';
 
 import { logger } from './shared/services/logger.js';
-import { initDeliverySyncWorker } from './modules/delivery/jobs/deliverySync.job.js';
-import { initOrderMaintenanceWorker } from './modules/orders/jobs/orderMaintenance.job.js';
-import { initSitemapWorker } from './modules/seo/jobs/sitemap.job.js';
-import { initCampaignExpiryWorker } from './modules/campaigns/jobs/campaignExpiry.job.js';
-import { stopAllWorkers, queueConnection } from './shared/utils/queue.manager.js';
+import { initDeliverySyncWorker, stopDeliverySyncScheduler } from './modules/delivery/jobs/deliverySync.job.js';
+import { initOrderMaintenanceWorker, stopOrderMaintenanceScheduler } from './modules/orders/jobs/orderMaintenance.job.js';
+import { initSitemapWorker, stopSitemapWorker } from './modules/seo/jobs/sitemap.job.js';
+import { initCampaignExpiryWorker, stopCampaignExpiryScheduler } from './modules/campaigns/jobs/campaignExpiry.job.js';
+import { createBackgroundWorker } from './shared/jobs/backgroundJob.worker.js';
+import { closeAdvisoryLockPool } from './shared/utils/pgAdvisoryLock.js';
 import { initSocket } from './lib/socket.js';
-import { startReconciliationJob } from './modules/delivery/jobs/reconciliation.job.js';
+import { startReconciliationJob, stopReconciliationScheduler } from './modules/delivery/jobs/reconciliation.job.js';
 
 let httpServer;
 let io;
+let backgroundWorker = null;
 
 const startServer = async () => {
   try {
     await prisma.$connect();
     logger.info('PostgreSQL Connected');
-
-    await redis.connect();
-    await pubClient.connect();
-    await subClient.connect();
-    logger.info('Redis (Main, Pub, Sub) Connected');
 
     initDeliverySyncWorker();
     initOrderMaintenanceWorker();
@@ -32,13 +28,24 @@ const startServer = async () => {
     initCampaignExpiryWorker();
     startReconciliationJob();
 
+    if (!backgroundWorker && env.NODE_ENV !== 'test') {
+      backgroundWorker = createBackgroundWorker({
+        pollIntervalMs: 5000,
+        concurrency: 1,
+      });
+      backgroundWorker.start();
+    }
+
     const { default: app } = await import('./app.js');
     httpServer = createServer(app);
+    // Keep-alive timeout > 60s prevents premature ECONNRESET when Vite proxy or Nginx reuses sockets
+    httpServer.keepAliveTimeout = 65000;
+    httpServer.headersTimeout = 66000;
     io = initSocket(httpServer);
 
-    httpServer.listen(env.PORT, () => {
+    httpServer.listen(env.PORT, '0.0.0.0', () => {
       logger.info(`Server running on port ${env.PORT}`);
-      
+
       // PM2 Zero Downtime Deployment Signal
       if (process.send) {
         process.send('ready');
@@ -61,8 +68,16 @@ const gracefulShutdown = async (signal) => {
   }, 10000).unref();
 
   try {
-    // 1. Stop BullMQ workers gracefully
-    await stopAllWorkers();
+    // 1. Stop schedulers and shared PostgreSQL background worker gracefully
+    stopDeliverySyncScheduler();
+    stopOrderMaintenanceScheduler();
+    await stopSitemapWorker();
+    stopCampaignExpiryScheduler();
+    stopReconciliationScheduler();
+    if (backgroundWorker) {
+      await backgroundWorker.stop();
+      backgroundWorker = null;
+    }
 
     // 2. Stop accepting new HTTP requests
     if (httpServer) {
@@ -82,16 +97,10 @@ const gracefulShutdown = async (signal) => {
       });
     }
 
-    // 4. Disconnect Prisma
+    // 4. Disconnect Prisma & PostgreSQL advisory lock pool
     await prisma.$disconnect();
+    await closeAdvisoryLockPool();
     logger.info('PostgreSQL disconnected.');
-
-    // 5. Disconnect Redis
-    if (redis.isOpen) await redis.quit();
-    if (pubClient.isOpen) await pubClient.quit();
-    if (subClient.isOpen) await subClient.quit();
-    queueConnection.disconnect();
-    logger.info('Redis disconnected.');
 
     logger.info('Graceful shutdown completed successfully.');
     process.exit(0);
@@ -116,4 +125,4 @@ process.on('unhandledRejection', (reason, promise) => {
   gracefulShutdown('unhandledRejection');
 });
 
-startServer();
+startServer();

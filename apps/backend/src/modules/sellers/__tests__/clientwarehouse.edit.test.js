@@ -1,15 +1,8 @@
 import { jest } from '@jest/globals';
 import { AppError } from '../../../shared/errors/AppError.js';
 
-const mockRedis = {
-  isOpen: true,
-  set: jest.fn().mockResolvedValue('OK'),
-  del: jest.fn().mockResolvedValue(1),
-  zRemRangeByScore: jest.fn().mockResolvedValue(1),
-  zCard: jest.fn().mockResolvedValue(0),
-  zAdd: jest.fn().mockResolvedValue(1),
-  expire: jest.fn().mockResolvedValue(1),
-};
+const mockReleaseLock = jest.fn().mockResolvedValue(undefined);
+const mockAcquirePgAdvisoryLock = jest.fn(async () => mockReleaseLock);
 
 const mockPrisma = {
   seller: {
@@ -26,10 +19,9 @@ const mockDelhiveryShipmentService = {
   editClientWarehouse: jest.fn()
 };
 
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: mockRedis,
-  pubClient: mockRedis,
-  subClient: mockRedis
+await jest.unstable_mockModule('../../../shared/utils/pgAdvisoryLock.js', () => ({
+  acquirePgAdvisoryLock: mockAcquirePgAdvisoryLock,
+  closeAdvisoryLockPool: jest.fn(),
 }));
 
 await jest.unstable_mockModule('../../../lib/prisma.js', () => ({
@@ -45,6 +37,8 @@ const { sellerService } = await import('../services/seller.service.js');
 describe('Delhivery Client Warehouse Updation', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockReleaseLock.mockResolvedValue(undefined);
+    mockAcquirePgAdvisoryLock.mockResolvedValue(mockReleaseLock);
   });
 
   const mockSeller = {
@@ -66,7 +60,7 @@ describe('Delhivery Client Warehouse Updation', () => {
   it('successfully updates warehouse and local DB on Delhivery success', async () => {
     mockPrisma.seller.findUnique.mockResolvedValue(mockSeller);
     mockDelhiveryShipmentService.editClientWarehouse.mockResolvedValue({ success: true });
-    mockRedis.set.mockResolvedValue('OK'); // Lock acquired
+    mockAcquirePgAdvisoryLock.mockResolvedValueOnce(mockReleaseLock); // Lock acquired
 
     await sellerService.editPickupLocation('user_123', { pincode: '110001', streetAddress: 'New Addr' }, '1.1.1.1');
 
@@ -79,7 +73,7 @@ describe('Delhivery Client Warehouse Updation', () => {
       where: { id: mockSeller.id },
       data: { pickupPincode: '110001', pickupAddress: 'New Addr' }
     });
-    expect(mockRedis.del).toHaveBeenCalled(); // Lock released
+    expect(mockReleaseLock).toHaveBeenCalled(); // Lock released
   });
 
   it('logs NEEDS_RECONCILIATION if Delhivery succeeds but local DB fails', async () => {
@@ -117,7 +111,9 @@ describe('Delhivery Client Warehouse Updation', () => {
 
   it('fails with CONCURRENT_OPERATION if lock cannot be acquired', async () => {
     mockPrisma.seller.findUnique.mockResolvedValue(mockSeller);
-    mockRedis.set.mockResolvedValue(null); // Lock failed to acquire
+    mockAcquirePgAdvisoryLock.mockRejectedValueOnce(
+      new AppError('Warehouse edit operation is already in progress for this location.', 409, 'CONCURRENT_OPERATION')
+    );
 
     await expect(sellerService.editPickupLocation('user_123', { pincode: '110001' }, '1.1.1.1'))
       .rejects.toThrow('Warehouse edit operation is already in progress');

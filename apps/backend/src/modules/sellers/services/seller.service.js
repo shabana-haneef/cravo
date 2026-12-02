@@ -14,20 +14,15 @@ import { emailService } from '../../auth/services/email.service.js';
 import { delhiveryShipmentService } from '../../delivery/services/delhiveryShipmentService.js';
 import { delhiveryService } from '../../delivery/services/delhivery.service.js';
 import { logger } from '../../../shared/services/logger.js';
-import { redis } from '../../../config/redis.js';
+import { acquirePgAdvisoryLock } from '../../../shared/utils/pgAdvisoryLock.js';
 
-export const acquireWarehouseLock = async (sellerId, locationName, operation = 'edit', ttlSeconds = 30) => {
-  if (redis && redis.isOpen) {
-    const lockKey = `delhivery:warehouse:${sellerId}:${locationName}:lock`;
-    const acquired = await redis.set(lockKey, 'LOCKED', { NX: true, EX: ttlSeconds });
-    if (!acquired) {
-      throw new AppError(`Warehouse ${operation} operation is already in progress for this location.`, 409, 'CONCURRENT_OPERATION');
-    }
-    return async () => {
-      await redis.del(lockKey).catch(() => {});
-    };
-  }
-  return async () => {};
+export const acquireWarehouseLock = async (sellerId, locationName, operation = 'edit') => {
+  const lockKey = `delhivery:warehouse:${sellerId}:${locationName}:lock`;
+  return acquirePgAdvisoryLock(lockKey, {
+    conflictMessage: `Warehouse ${operation} operation is already in progress for this location.`,
+    conflictStatus: 409,
+    conflictCode: 'CONCURRENT_OPERATION',
+  });
 };
 
 async function _syncPickupLocation(sellerId, sellerData) {
@@ -554,7 +549,7 @@ export const sellerService = {
     const hashedOtp = await otpService.hashOtp(otp);
     const key = `bank-update:${userId}`;
     
-    // Save to Redis with 5 minutes TTL (300 seconds)
+    // Save to PostgreSQL with 5 minutes TTL (300 seconds)
     await otpService.saveOtp(key, hashedOtp, 300);
 
     // Send email

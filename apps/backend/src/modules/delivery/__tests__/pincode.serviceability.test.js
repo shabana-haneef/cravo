@@ -6,17 +6,6 @@ import { AppError } from '../../../shared/errors/AppError.js';
 process.env.DELHIVERY_API_TOKEN = 'test_delhivery_token_123';
 process.env.DELHIVERY_ENV = 'prod';
 
-// Mock Redis
-const mockRedis = {
-  isOpen: true,
-  get: jest.fn(),
-  setEx: jest.fn()
-};
-
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: mockRedis
-}));
-
 // Mock logger
 await jest.unstable_mockModule('../../../shared/services/logger.js', () => ({
   logger: {
@@ -36,8 +25,6 @@ describe('Delhivery Pincode Serviceability (Normal B2C & Heavy)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     delhiveryService.clearCache();
-    mockRedis.get.mockResolvedValue(null);
-    mockRedis.setEx.mockResolvedValue('OK');
     axiosGetSpy = jest.spyOn(axios.Axios.prototype, 'get');
   });
 
@@ -139,10 +126,7 @@ describe('Delhivery Pincode Serviceability (Normal B2C & Heavy)', () => {
       );
     });
 
-    it('handles Redis failure gracefully by querying API and caching in memory', async () => {
-      mockRedis.get.mockRejectedValueOnce(new Error('Redis connection lost'));
-      mockRedis.setEx.mockRejectedValueOnce(new Error('Redis connection lost'));
-
+    it('caches serviceability result in memory on first check and serves cached result on subsequent call', async () => {
       axiosGetSpy.mockResolvedValueOnce({
         status: 200,
         data: {
@@ -160,30 +144,18 @@ describe('Delhivery Pincode Serviceability (Normal B2C & Heavy)', () => {
         }
       });
 
-      const result = await delhiveryService.checkPincodeServiceability('680002');
-      expect(result.serviceable).toBe(true);
-      expect(result.cod).toBe(false);
-      expect(result.prepaid).toBe(true);
-    });
+      const first = await delhiveryService.checkPincodeServiceability('680002');
+      expect(first.cached).toBe(false);
+      expect(first.serviceable).toBe(true);
+      expect(first.cod).toBe(false);
+      expect(first.prepaid).toBe(true);
+      expect(axiosGetSpy).toHaveBeenCalledTimes(1);
 
-    it('serves from Redis cache on cache hit without calling Delhivery', async () => {
-      mockRedis.get.mockResolvedValueOnce(
-        JSON.stringify({
-          pincode: '680001',
-          serviceable: true,
-          deliverable: true,
-          serviceType: 'B2C',
-          productType: 'B2C',
-          city: 'Thrissur'
-        })
-      );
-
-      const result = await delhiveryService.checkPincodeServiceability('680001');
-
-      expect(result.cached).toBe(true);
-      expect(result.serviceable).toBe(true);
-      expect(result.city).toBe('Thrissur');
-      expect(axiosGetSpy).not.toHaveBeenCalled();
+      const second = await delhiveryService.checkPincodeServiceability('680002');
+      expect(second.cached).toBe(true);
+      expect(second.serviceable).toBe(true);
+      expect(second.city).toBe('Thrissur');
+      expect(axiosGetSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -261,24 +233,31 @@ describe('Delhivery Pincode Serviceability (Normal B2C & Heavy)', () => {
 
   describe('3. Cache Isolation Between B2C and Heavy', () => {
     it('ensures B2C cache does NOT satisfy Heavy check and vice versa', async () => {
-      // 1. Mock Redis returning cache hit ONLY for B2C
-      mockRedis.get.mockImplementation(async (key) => {
-        if (key === 'delhivery:serviceability:b2c:560001') {
-          return JSON.stringify({
-            pincode: '560001',
-            serviceable: true,
-            serviceType: 'B2C',
-            productType: 'B2C'
-          });
+      // 1. Warm B2C cache via Delhivery API
+      axiosGetSpy.mockResolvedValueOnce({
+        status: 200,
+        data: {
+          delivery_codes: [
+            {
+              postal_code: {
+                pin: 560001,
+                pre_paid: 'Y',
+                cod: 'N'
+              }
+            }
+          ]
         }
-        return null;
       });
 
-      // 2. Query B2C -> should hit cache
+      const initialB2c = await delhiveryService.checkPincodeServiceability('560001');
+      expect(initialB2c.cached).toBe(false);
+      expect(axiosGetSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Query B2C again -> should hit in-memory cache
       const b2cResult = await delhiveryService.checkPincodeServiceability('560001');
       expect(b2cResult.cached).toBe(true);
       expect(b2cResult.serviceType).toBe('B2C');
-      expect(axiosGetSpy).not.toHaveBeenCalled();
+      expect(axiosGetSpy).toHaveBeenCalledTimes(1);
 
       // 3. Query Heavy for same pincode -> must NOT use B2C cache and must call Delhivery
       axiosGetSpy.mockResolvedValueOnce({

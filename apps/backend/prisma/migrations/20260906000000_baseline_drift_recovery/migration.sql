@@ -15,13 +15,13 @@ CREATE TYPE "public"."CampaignStatus" AS ENUM ('DRAFT', 'PENDING_PAYMENT', 'PEND
 -- the enum.
 
 
-ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'NOT_CREATED';
-ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'CREATING';
-ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'CREATED';
-ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'PICKUP_SCHEDULED';
-ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'READY_FOR_PICKUP';
-ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'NDR';
-ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'RTO';
+ALTER TYPE "public"."DeliveryStatus" ADD VALUE IF NOT EXISTS 'NOT_CREATED';
+ALTER TYPE "public"."DeliveryStatus" ADD VALUE IF NOT EXISTS 'CREATING';
+ALTER TYPE "public"."DeliveryStatus" ADD VALUE IF NOT EXISTS 'CREATED';
+ALTER TYPE "public"."DeliveryStatus" ADD VALUE IF NOT EXISTS 'PICKUP_SCHEDULED';
+ALTER TYPE "public"."DeliveryStatus" ADD VALUE IF NOT EXISTS 'READY_FOR_PICKUP';
+ALTER TYPE "public"."DeliveryStatus" ADD VALUE IF NOT EXISTS 'NDR';
+ALTER TYPE "public"."DeliveryStatus" ADD VALUE IF NOT EXISTS 'RTO';
 
 -- AlterEnum
 -- This migration adds more than one value to an enum.
@@ -31,17 +31,17 @@ ALTER TYPE "public"."DeliveryStatus" ADD VALUE 'RTO';
 -- the enum.
 
 
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'PAID';
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'SELLER_ACCEPTED';
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'SELLER_REJECTED';
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'PROCESSING';
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'SHIPPED';
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'RETURN_REQUESTED';
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'RETURNED';
-ALTER TYPE "public"."OrderStatus" ADD VALUE 'RTO';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'PAID';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'SELLER_ACCEPTED';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'SELLER_REJECTED';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'PROCESSING';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'SHIPPED';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'RETURN_REQUESTED';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'RETURNED';
+ALTER TYPE "public"."OrderStatus" ADD VALUE IF NOT EXISTS 'RTO';
 
 -- AlterEnum
-ALTER TYPE "public"."SellerDocumentType" ADD VALUE 'FSSAI_LICENSE';
+ALTER TYPE "public"."SellerDocumentType" ADD VALUE IF NOT EXISTS 'FSSAI_LICENSE';
 
 -- DropIndex
 DROP INDEX "public"."Product_slug_idx";

@@ -2,7 +2,9 @@ import { logger } from '../../../shared/services/logger.js';
 import { checkSlidingRateLimit } from '../../../shared/utils/rateLimiter.js';
 import { AppError } from '../../../shared/errors/AppError.js';
 import axios from 'axios';
-import { redis } from '../../../config/redis.js';
+
+// Process-local fixed-window state for Delhivery Tracking API (750 requests / 5 mins)
+const trackingRateLimitState = { count: 0, expiresAt: 0 };
 
 // Dynamic helpers — read process.env at call time (after dotenv has loaded)
 const getToken = () => process.env.DELHIVERY_API_TOKEN || process.env.DELHIVERY_API_KEY;
@@ -398,26 +400,13 @@ export const delhiveryShipmentService = {
     }
 
     // Rate Limiting (3000 requests / 5 minutes)
-    const RATE_LIMIT_KEY = 'delhivery:shipping-label:rate_limit';
-    const RATE_LIMIT_WINDOW_SECONDS = 300;
-    const MAX_REQUESTS = 3000;
-
-    if (redis && redis.isOpen) {
-      try {
-        const now = Date.now();
-        const windowStart = now - RATE_LIMIT_WINDOW_SECONDS * 1000;
-        await redis.zRemRangeByScore(RATE_LIMIT_KEY, 0, windowStart);
-        const currentCount = await redis.zCard(RATE_LIMIT_KEY);
-        if (currentCount >= MAX_REQUESTS) {
-          throw new AppError('Delhivery label generation rate limit exceeded.', 429, 'DELHIVERY_LABEL_RATE_LIMITED');
-        }
-        await redis.zAdd(RATE_LIMIT_KEY, { score: now, value: `${now}:${Math.random().toString(36).slice(2, 6)}` });
-        await redis.expire(RATE_LIMIT_KEY, RATE_LIMIT_WINDOW_SECONDS);
-      } catch (err) {
-        if (err instanceof AppError) throw err;
-        logger.warn({ err: err.message }, 'Redis rate limit check failed for shipping label');
-      }
-    }
+    await checkSlidingRateLimit(
+      'delhivery:shipping-label:rate_limit',
+      3000,
+      300,
+      'Delhivery label generation rate limit exceeded.',
+      'DELHIVERY_LABEL_RATE_LIMITED'
+    );
 
     try {
       const delhiveryClient = createDelhiveryClient();
@@ -493,24 +482,16 @@ export const delhiveryShipmentService = {
       throw new AppError('Delhivery tracking API supports a maximum of 50 waybills per request.', 400);
     }
 
-    // Shared Rate Limiter for Tracking API (750 requests / 5 mins)
-    // Basic Redis token bucket or sliding window limit could be used. 
-    // Here we implement a simple incrementing counter.
-    const RATE_LIMIT_KEY = 'delhivery:tracking:rate_limit';
-    try {
-      if (redis && redis.isOpen) {
-        const current = await redis.incr(RATE_LIMIT_KEY);
-        if (current === 1) {
-          await redis.expire(RATE_LIMIT_KEY, 300); // 5 minutes
-        }
-        if (current > 750) {
-          const ttl = await redis.ttl(RATE_LIMIT_KEY);
-          throw new AppError(`Delhivery tracking rate limit exceeded. Try again in ${ttl} seconds.`, 429, 'DELHIVERY_RATE_LIMITED');
-        }
-      }
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-      logger.warn({ err: err.message }, 'Redis rate limit check failed, proceeding anyway.');
+    // Process-local fixed-window rate limiter for Tracking API (750 requests / 5 mins)
+    const now = Date.now();
+    if (now >= trackingRateLimitState.expiresAt) {
+      trackingRateLimitState.count = 0;
+      trackingRateLimitState.expiresAt = now + 300 * 1000;
+    }
+    trackingRateLimitState.count += 1;
+    if (trackingRateLimitState.count > 750) {
+      const ttl = Math.max(1, Math.ceil((trackingRateLimitState.expiresAt - now) / 1000));
+      throw new AppError(`Delhivery tracking rate limit exceeded. Try again in ${ttl} seconds.`, 429, 'DELHIVERY_RATE_LIMITED');
     }
 
     try {

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { 
-  Boxes, Key, Cpu, Radio, Database, Activity, RefreshCw, 
+  Boxes, Key, Cpu, Database, Activity, RefreshCw,
   Mail, Play, Server, AlertCircle, CheckCircle2, ShieldAlert,
   Send, X, Search, Clock, Barcode, PackageCheck
 } from 'lucide-react';
@@ -207,19 +207,6 @@ export const AdminIntegrationsPage = () => {
         <div className="text-[10px] text-gray-400 space-y-1">
           <p>Connections: <span className="font-bold text-gray-700">{details?.activeConnections || 1} active</span></p>
           <p>Storage engine: <span className="font-semibold text-gray-700">Relational DB</span></p>
-        </div>
-      )
-    },
-    redis: {
-      name: 'Redis Cache Layer',
-      desc: 'In-memory data structure cache layer, distributed lock client, and request throttlers.',
-      icon: <Radio className="text-purple-600 w-5 h-5" />,
-      type: 'Performance Caching',
-      testable: false,
-      renderDetails: (details) => (
-        <div className="text-[10px] text-gray-400 space-y-1">
-          <p>Memory Usage: <span className="font-bold text-gray-700">{details?.memoryUsage || 'N/A'}</span></p>
-          <p>Clients prefix: <span className="font-semibold text-gray-700">cravo:*</span></p>
         </div>
       )
     },
@@ -529,7 +516,6 @@ export const AdminIntegrationsPage = () => {
             >
               <option value="">All Services</option>
               <option value="Database">Database</option>
-              <option value="Redis">Redis Cache</option>
               <option value="SMTP">SMTP Provider</option>
               <option value="Cloudinary">Cloudinary CDN</option>
               <option value="Razorpay">Razorpay Checkout</option>

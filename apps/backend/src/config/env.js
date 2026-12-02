@@ -14,9 +14,6 @@ const envSchema = z.object({
   // Database
   DATABASE_URL: z.string().url("Must be a valid Postgres connection string"),
 
-  // Redis
-  REDIS_URL: z.string().url("Must be a valid Redis connection string").default('redis://localhost:6379'),
-
   // JWT
   JWT_ACCESS_SECRET: z.string().min(32, "JWT_ACCESS_SECRET must be at least 32 characters"),
   JWT_REFRESH_SECRET: z.string().min(32, "JWT_REFRESH_SECRET must be at least 32 characters"),
@@ -53,6 +50,9 @@ const envSchema = z.object({
   RAZORPAY_KEY_ID: z.string().min(1, "Razorpay Key ID is required"),
   RAZORPAY_KEY_SECRET: z.string().min(1, "Razorpay Secret is required"),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
+
+  // Email (Resend)
+  RESEND_API_KEY: z.string().optional(),
 });
 
 const _env = envSchema.safeParse(process.env);

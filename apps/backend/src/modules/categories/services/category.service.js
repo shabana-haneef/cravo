@@ -4,7 +4,23 @@ import { AppError } from '../../../shared/errors/AppError.js';
 import { cloudinaryService } from '../../../shared/services/cloudinary.service.js';
 import { productRepository } from '../../products/repositories/product.repository.js';
 import prisma from '../../../lib/prisma.js';
-import { redis } from '../../../config/redis.js';
+
+const CATEGORY_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const categoryCache = new Map();
+
+function getCachedCategories(key) {
+  const entry = categoryCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    categoryCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedCategories(key, value) {
+  categoryCache.set(key, { value, expiresAt: Date.now() + CATEGORY_CACHE_TTL_MS });
+}
 
 const DEFAULT_CATEGORIES = [
   { name: 'Pickles', imageUrl: '/images/categories/images/pickles.png' },
@@ -38,19 +54,26 @@ export const categoryService = {
       imagePublicId = uploadResult.public_id;
     }
 
-    return categoryRepository.create({ 
+    const created = await categoryRepository.create({
       ...data, 
       slug, 
       imageUrl, 
       imagePublicId 
     });
+    this.clearCache();
+    return created;
+  },
+  clearCache() {
+    const count = categoryCache.size;
+    categoryCache.clear();
+    return count;
   },
   async getCategories(activeOnly = false) {
     const cacheKey = activeOnly ? 'categories:public' : 'categories:all';
 
-    if (activeOnly && redis.isOpen) {
-      const cached = await redis.get(cacheKey);
-      if (cached) return JSON.parse(cached);
+    if (activeOnly) {
+      const cached = getCachedCategories(cacheKey);
+      if (cached) return cached;
     }
 
     // 1. Seed missing default categories individually
@@ -86,8 +109,8 @@ export const categoryService = {
     const categories = await categoryRepository.findAll(activeOnly);
     
     // Cache result if looking for public active categories
-    if (activeOnly && redis.isOpen) {
-      await redis.set(cacheKey, JSON.stringify(categories), { EX: 3600 }); // 1 hour TTL
+    if (activeOnly) {
+      setCachedCategories(cacheKey, categories);
     }
     
     return categories;
@@ -104,9 +127,13 @@ export const categoryService = {
       const existing = await categoryRepository.findBySlug(slug);
       if (existing && existing.id !== id) throw new AppError("Category already exists", 400);
     }
-    return categoryRepository.update(id, { ...data, slug });
+    const updated = await categoryRepository.update(id, { ...data, slug });
+    this.clearCache();
+    return updated;
   },
   async deleteCategory(id) {
-    return categoryRepository.delete(id);
+    const deleted = await categoryRepository.delete(id);
+    this.clearCache();
+    return deleted;
   }
 };

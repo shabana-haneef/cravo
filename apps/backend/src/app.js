@@ -4,8 +4,6 @@ import helmet from "helmet";
 import compression from "compression";
 import cookieParser from "cookie-parser";
 import { rateLimit } from "express-rate-limit";
-import { RedisStore } from "rate-limit-redis";
-import { redis } from "./config/redis.js";
 import routes from "./routes/v1/index.js";
 import delhiveryRoutes from "./modules/delivery/routes/delhivery.routes.js";
 import seoRoutes from "./modules/seo/routes/seo.routes.js";
@@ -13,9 +11,6 @@ import { env } from "./config/env.js";
 
 import { notFound } from "./shared/middleware/notFound.middleware.js";
 import { errorHandler } from "./shared/middleware/error.middleware.js";
-import { bullBoardRouter } from "./shared/utils/bullBoard.js";
-import { protect } from "./shared/middleware/auth.middleware.js";
-import { allowRoles } from "./shared/middleware/role.middleware.js";
 
 import swaggerUi from "swagger-ui-express";
 import { swaggerSpec } from "./config/swagger.js";
@@ -26,11 +21,7 @@ const generalLimiter = rateLimit({
   max: env.RATE_LIMIT_GENERAL_MAX,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  message: { success: false, message: 'Too many requests, please try again later.' },
-  store: env.NODE_ENV === 'test' ? undefined : new RedisStore({
-    sendCommand: (...args) => redis.sendCommand(args),
-    prefix: 'rl:general:'
-  })
+  message: { success: false, message: 'Too many requests, please try again later.' }
 });
 
 
@@ -56,8 +47,12 @@ app.use(
   cors({
     origin: function (origin, callback) {
       // Allow requests with no origin (e.g., mobile apps, curl, server-to-server)
-      // If the origin exists, it MUST strictly match the explicit allowlist
-      if (!origin || allowedOrigins.includes(origin)) {
+      // Allow local loopback dev origins (e.g., Vite on 5173/5174/etc.)
+      const isLocalOrigin =
+        origin &&
+        /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
+
+      if (!origin || allowedOrigins.includes(origin) || isLocalOrigin) {
         callback(null, true);
       } else {
         // Reject all other origins
@@ -93,19 +88,13 @@ app.get("/ready", async (req, res) => {
     const { prisma } = await import("./config/prisma.js");
     await prisma.$queryRaw`SELECT 1`;
 
-    // Check Redis
-    if (!redis.isOpen) throw new Error("Redis is not connected");
-
-    res.status(200).json({ status: "OK", database: "connected", redis: "connected" });
+    res.status(200).json({ status: "OK", database: "connected" });
   } catch (error) {
     res.status(503).json({ status: "ERROR", message: error.message });
   }
 });
 
 
-
-// Bull Board UI (Admin Only)
-app.use("/api/admin/queues", protect, allowRoles('ADMIN'), bullBoardRouter);
 
 app.use(
   "/api/v1",

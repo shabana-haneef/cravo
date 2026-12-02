@@ -6,21 +6,13 @@ import { AppError } from '../../../shared/errors/AppError.js';
 process.env.DELHIVERY_API_TOKEN = 'test_delhivery_token_ewaybill';
 process.env.DELHIVERY_ENV = 'prod';
 
-// Mock Redis
-const mockRedis = {
-  isOpen: true,
-  get: jest.fn(),
-  setEx: jest.fn(),
-  set: jest.fn().mockResolvedValue('OK'),
-  del: jest.fn().mockResolvedValue(1),
-  on: jest.fn(),
-  duplicate: jest.fn().mockReturnValue({ on: jest.fn() })
-};
+// Mock PostgreSQL advisory lock
+const mockReleaseLock = jest.fn().mockResolvedValue(undefined);
+const mockAcquirePgAdvisoryLock = jest.fn(async () => mockReleaseLock);
 
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: mockRedis,
-  pubClient: mockRedis,
-  subClient: mockRedis
+await jest.unstable_mockModule('../../../shared/utils/pgAdvisoryLock.js', () => ({
+  acquirePgAdvisoryLock: mockAcquirePgAdvisoryLock,
+  closeAdvisoryLockPool: jest.fn(),
 }));
 
 // Mock logger
@@ -41,13 +33,11 @@ await jest.unstable_mockModule('../../payments/services/refund.service.js', () =
   refundService: mockRefundService
 }));
 
-// Mock reconciliationQueue
-const mockReconciliationQueue = {
-  add: jest.fn().mockResolvedValue({})
-};
+// Mock reconciliation enqueue
+const mockEnqueueReconciliationJob = jest.fn().mockResolvedValue({});
 
 await jest.unstable_mockModule('../jobs/reconciliation.job.js', () => ({
-  reconciliationQueue: mockReconciliationQueue
+  enqueueReconciliationJob: mockEnqueueReconciliationJob
 }));
 
 // Mock prisma
@@ -130,8 +120,8 @@ describe('Delhivery E-Waybill Update API Architecture', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockRedis.set.mockResolvedValue('OK');
-    mockRedis.del.mockResolvedValue(1);
+    mockReleaseLock.mockResolvedValue(undefined);
+    mockAcquirePgAdvisoryLock.mockResolvedValue(mockReleaseLock);
 
     mockPrisma.delivery.findFirst.mockResolvedValue({ ...mockDelivery });
     mockPrisma.delivery.findUnique.mockResolvedValue({ ...mockDelivery });
@@ -444,9 +434,11 @@ describe('Delhivery E-Waybill Update API Architecture', () => {
     });
   });
 
-  describe('7. Concurrency & Redis Distributed Locking', () => {
+  describe('7. Concurrency & PostgreSQL Advisory Locking', () => {
     it('blocks simultaneous operations on the same delivery with 409 CONCURRENT_OPERATION', async () => {
-      mockRedis.set.mockResolvedValueOnce(null); // Lock acquisition fails (already locked)
+      mockAcquirePgAdvisoryLock.mockRejectedValueOnce(
+        new AppError('Another e-waybill update operation is currently in progress for this shipment. Please wait.', 409, 'CONCURRENT_OPERATION')
+      );
 
       await expect(
         deliveryService.updateEwaybill('del_123', { dcn: 'INV-123', ewbn: '121456789012' }, sellerActor)
@@ -479,7 +471,7 @@ describe('Delhivery E-Waybill Update API Architecture', () => {
         })
       );
 
-      expect(mockReconciliationQueue.add).toHaveBeenCalledWith(
+      expect(mockEnqueueReconciliationJob).toHaveBeenCalledWith(
         'reconcile-ewaybill',
         expect.objectContaining({
           deliveryId: 'del_123',
@@ -494,7 +486,7 @@ describe('Delhivery E-Waybill Update API Architecture', () => {
   });
 
   describe('9. Post-Delhivery DB Failure Handling (NEEDS_RECONCILIATION)', () => {
-    it('flags NEEDS_RECONCILIATION and enqueues to reconciliationQueue when local DB update fails after Delhivery success', async () => {
+    it('flags NEEDS_RECONCILIATION and enqueues reconciliation job when local DB update fails after Delhivery success', async () => {
       mockPrisma.delivery.update.mockRejectedValueOnce(new Error('Postgres connection dead during delivery update'));
 
       await expect(
@@ -520,8 +512,8 @@ describe('Delhivery E-Waybill Update API Architecture', () => {
         })
       );
 
-      // Added to reconciliation queue
-      expect(mockReconciliationQueue.add).toHaveBeenCalledWith(
+      // Added to reconciliation job queue
+      expect(mockEnqueueReconciliationJob).toHaveBeenCalledWith(
         'reconcile-ewaybill',
         expect.objectContaining({
           deliveryId: 'del_123',

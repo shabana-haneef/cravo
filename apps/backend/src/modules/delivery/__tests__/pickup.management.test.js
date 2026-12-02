@@ -6,25 +6,20 @@ import { AppError } from '../../../shared/errors/AppError.js';
 process.env.DELHIVERY_API_TOKEN = 'test_delhivery_token_pickup';
 process.env.DELHIVERY_ENV = 'prod';
 
-// Mock Redis
-const mockRedis = {
-  isOpen: true,
-  get: jest.fn(),
-  setEx: jest.fn(),
-  set: jest.fn().mockResolvedValue('OK'),
-  del: jest.fn().mockResolvedValue(1),
-  on: jest.fn(),
-  duplicate: jest.fn().mockReturnValue({ on: jest.fn() }),
-  zRemRangeByScore: jest.fn().mockResolvedValue(1),
-  zCard: jest.fn().mockResolvedValue(0),
-  zAdd: jest.fn().mockResolvedValue(1),
-  expire: jest.fn().mockResolvedValue(1)
-};
+// Mock PostgreSQL advisory lock
+const mockReleaseLock = jest.fn().mockResolvedValue(undefined);
+const mockAcquirePgAdvisoryLock = jest.fn(async () => mockReleaseLock);
 
-await jest.unstable_mockModule('../../../config/redis.js', () => ({
-  redis: mockRedis,
-  pubClient: mockRedis,
-  subClient: mockRedis
+await jest.unstable_mockModule('../../../shared/utils/pgAdvisoryLock.js', () => ({
+  acquirePgAdvisoryLock: mockAcquirePgAdvisoryLock,
+  closeAdvisoryLockPool: jest.fn(),
+}));
+
+// Mock shared rate limiter
+const mockCheckSlidingRateLimit = jest.fn().mockResolvedValue(undefined);
+
+await jest.unstable_mockModule('../../../shared/utils/rateLimiter.js', () => ({
+  checkSlidingRateLimit: mockCheckSlidingRateLimit,
 }));
 
 // Mock logger
@@ -45,13 +40,11 @@ await jest.unstable_mockModule('../../payments/services/refund.service.js', () =
   refundService: mockRefundService
 }));
 
-// Mock reconciliationQueue
-const mockReconciliationQueue = {
-  add: jest.fn().mockResolvedValue({})
-};
+// Mock reconciliation enqueue
+const mockEnqueueReconciliationJob = jest.fn().mockResolvedValue({});
 
 await jest.unstable_mockModule('../jobs/reconciliation.job.js', () => ({
-  reconciliationQueue: mockReconciliationQueue
+  enqueueReconciliationJob: mockEnqueueReconciliationJob
 }));
 
 // Mock prisma
@@ -172,8 +165,9 @@ describe('Delhivery Pickup Cancellation & Rescheduling Architecture', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     axiosPostSpy = jest.spyOn(axios.Axios.prototype, 'post');
-    mockRedis.set.mockResolvedValue('OK');
-    mockRedis.del.mockResolvedValue(1);
+    mockReleaseLock.mockResolvedValue(undefined);
+    mockAcquirePgAdvisoryLock.mockResolvedValue(mockReleaseLock);
+    mockCheckSlidingRateLimit.mockResolvedValue(undefined);
 
     mockPrisma.delivery.findFirst.mockImplementation(async ({ where }) => {
       // If we are looking for the shared pickup (id: { not: ... }), return null by default in tests
@@ -241,7 +235,9 @@ describe('Delhivery Pickup Cancellation & Rescheduling Architecture', () => {
     });
 
     it('enforces 4000/5m rate limit', async () => {
-      mockRedis.zCard.mockResolvedValueOnce(4000);
+      mockCheckSlidingRateLimit.mockRejectedValueOnce(
+        new AppError('Delhivery pickup creation rate limit exceeded. Please try again in a few minutes.', 429, 'DELHIVERY_PICKUP_RATE_LIMITED')
+      );
       
       await expect(
         delhiveryShipmentService.createPickupRequest(mockSeller, 1)
@@ -684,7 +680,7 @@ describe('Delhivery Pickup Cancellation & Rescheduling Architecture', () => {
       });
 
       // Enqueued for reconciliation
-      expect(mockReconciliationQueue.add).toHaveBeenCalledWith(
+      expect(mockEnqueueReconciliationJob).toHaveBeenCalledWith(
         'reconcile-pickup',
         expect.objectContaining({
           deliveryId: 'del_123',
@@ -697,7 +693,7 @@ describe('Delhivery Pickup Cancellation & Rescheduling Architecture', () => {
       expect(axiosPostSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('handles ambiguous timeout on new pickup creation and enqueues to reconciliationQueue', async () => {
+    it('handles ambiguous timeout on new pickup creation and enqueues reconciliation job', async () => {
       // Old cancel succeeds
       axiosPostSpy.mockResolvedValueOnce({
         data: { status: true }
@@ -717,7 +713,7 @@ describe('Delhivery Pickup Cancellation & Rescheduling Architecture', () => {
       });
 
       // Enqueued for reconciliation
-      expect(mockReconciliationQueue.add).toHaveBeenCalledWith(
+      expect(mockEnqueueReconciliationJob).toHaveBeenCalledWith(
         'reconcile-pickup',
         expect.objectContaining({
           deliveryId: 'del_123',
@@ -729,31 +725,26 @@ describe('Delhivery Pickup Cancellation & Rescheduling Architecture', () => {
   });
 
   describe('5. Concurrency & Idempotency Locking', () => {
-    it('blocks concurrent pickup operations via process-local lock when Redis is unavailable', async () => {
-      mockRedis.isOpen = false;
-      try {
-        // Simulate slow Delhivery response
-        axiosPostSpy.mockImplementationOnce(() => new Promise((resolve) => {
-          setTimeout(() => resolve({ data: { status: true } }), 100);
-        }));
+    it('fails closed when PostgreSQL advisory lock acquisition fails', async () => {
+      mockAcquirePgAdvisoryLock.mockRejectedValueOnce(
+        new AppError('Unable to acquire operation lock. Please try again.', 503, 'LOCK_UNAVAILABLE')
+      );
 
-        const op1 = deliveryService.cancelPickup('del_123', sellerActor);
-        const op2 = deliveryService.cancelPickup('del_123', sellerActor);
+      await expect(
+        deliveryService.cancelPickup('del_123', sellerActor)
+      ).rejects.toMatchObject({
+        code: 'LOCK_UNAVAILABLE',
+        statusCode: 503,
+      });
 
-        const [res1, err2] = await Promise.allSettled([op1, op2]);
-
-        expect(res1.status).toBe('fulfilled');
-        expect(err2.status).toBe('rejected');
-        expect(err2.reason.code).toBe('CONCURRENT_OPERATION');
-        expect(err2.reason.message).toContain('Another pickup operation is currently in progress');
-      } finally {
-        mockRedis.isOpen = true;
-      }
+      expect(axiosPostSpy).not.toHaveBeenCalled();
+      expect(mockPrisma.delivery.update).not.toHaveBeenCalled();
     });
 
-    it('blocks concurrent pickup operations via Redis distributed lock across multiple backend instances', async () => {
-      // Simulate another Cravo backend instance holding the Redis lock (SET NX returns null)
-      mockRedis.set.mockResolvedValueOnce(null);
+    it('blocks concurrent pickup operations via PostgreSQL advisory lock across multiple backend instances', async () => {
+      mockAcquirePgAdvisoryLock.mockRejectedValueOnce(
+        new AppError('Another pickup operation is currently in progress for this shipment. Please wait.', 409, 'CONCURRENT_OPERATION')
+      );
 
       await expect(
         deliveryService.cancelPickup('del_123', sellerActor)
@@ -767,8 +758,10 @@ describe('Delhivery Pickup Cancellation & Rescheduling Architecture', () => {
       expect(mockPrisma.delivery.update).not.toHaveBeenCalled();
     });
 
-    it('blocks concurrent reschedule operations via Redis distributed lock across multiple backend instances', async () => {
-      mockRedis.set.mockResolvedValueOnce(null);
+    it('blocks concurrent reschedule operations via PostgreSQL advisory lock across multiple backend instances', async () => {
+      mockAcquirePgAdvisoryLock.mockRejectedValueOnce(
+        new AppError('Another pickup operation is currently in progress for this shipment. Please wait.', 409, 'CONCURRENT_OPERATION')
+      );
 
       await expect(
         deliveryService.reschedulePickup('del_123', sellerActor, {

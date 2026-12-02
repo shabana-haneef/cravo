@@ -10,7 +10,38 @@ import { notificationService } from '../../notifications/services/notification.s
 import { governanceSettingsService } from '../../admin/services/governanceSettings.service.js';
 import prisma from '../../../lib/prisma.js';
 import { AppError } from '../../../shared/errors/AppError.js';
-import { redis } from '../../../config/redis.js';
+
+const CATALOG_LIST_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const CATALOG_PRODUCT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_CATALOG_CACHE_ENTRIES = 1000;
+
+const catalogCache = new Map();
+
+const _getCatalogCache = (key) => {
+  const entry = catalogCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    catalogCache.delete(key);
+    return null;
+  }
+  return entry.value;
+};
+
+const _setCatalogCache = (key, value, ttlMs) => {
+  const now = Date.now();
+  if (!catalogCache.has(key) && catalogCache.size >= MAX_CATALOG_CACHE_ENTRIES) {
+    for (const [k, entry] of catalogCache.entries()) {
+      if (entry.expiresAt <= now) {
+        catalogCache.delete(k);
+      }
+    }
+    if (catalogCache.size >= MAX_CATALOG_CACHE_ENTRIES) {
+      const oldestKey = catalogCache.keys().next().value;
+      if (oldestKey !== undefined) catalogCache.delete(oldestKey);
+    }
+  }
+  catalogCache.set(key, { value, expiresAt: now + ttlMs });
+};
 
 const _applyCampaignModifiers = async (products) => {
   if (!products || products.length === 0) return products;
@@ -76,25 +107,18 @@ const _applyCampaignModifiers = async (products) => {
   return isArray ? items : items[0];
 };
 
-const _clearCatalogCache = async () => {
-  if (!redis || !redis.isOpen) return;
-  try {
-    let cursor = 0;
-    do {
-      const result = await redis.scan(cursor, { MATCH: 'catalog:list:*', COUNT: 100 });
-      cursor = result.cursor;
-      if (result.keys && result.keys.length > 0) await redis.del(result.keys);
-    } while (Number(cursor) !== 0);
-
-    cursor = 0;
-    do {
-      const result = await redis.scan(cursor, { MATCH: 'catalog:suggestions:*', COUNT: 100 });
-      cursor = result.cursor;
-      if (result.keys && result.keys.length > 0) await redis.del(result.keys);
-    } while (Number(cursor) !== 0);
-  } catch (error) {
-    console.error('Failed to clear catalog cache:', error);
+const _clearCatalogCache = () => {
+  for (const key of catalogCache.keys()) {
+    if (key.startsWith('catalog:list:') || key.startsWith('catalog:suggestions:')) {
+      catalogCache.delete(key);
+    }
   }
+};
+
+const _invalidateProductEntries = (productId, slug) => {
+  _clearCatalogCache();
+  if (productId) catalogCache.delete(`catalog:product:${productId}`);
+  if (slug) catalogCache.delete(`catalog:product:${slug}`);
 };
 
 export const productService = {
@@ -284,22 +308,14 @@ export const productService = {
         await productRepository.update(product.id, updates, tx);
       });
       
-      _clearCatalogCache();
-      if (redis && redis.isOpen) {
-        redis.del(`catalog:product:${product.id}`).catch(()=>{});
-        redis.del(`catalog:product:${product.slug}`).catch(()=>{});
-      }
+      _invalidateProductEntries(product.id, product.slug);
 
       return productRepository.findById(product.id);
     } else {
       if (Object.keys(updates).length > 0) {
         const updatedProduct = await productRepository.update(product.id, updates);
         
-        _clearCatalogCache();
-        if (redis && redis.isOpen) {
-          redis.del(`catalog:product:${product.id}`).catch(()=>{});
-          redis.del(`catalog:product:${product.slug}`).catch(()=>{});
-        }
+        _invalidateProductEntries(product.id, product.slug);
         
         return updatedProduct;
       }
@@ -321,11 +337,7 @@ export const productService = {
       await tx.product.delete({ where: { id: productId } });
     });
     
-    await _clearCatalogCache();
-    if (redis && redis.isOpen) {
-      await redis.del(`catalog:product:${product.id}`).catch(()=>{});
-      await redis.del(`catalog:product:${product.slug}`).catch(()=>{});
-    }
+    _invalidateProductEntries(product.id, product.slug);
 
     return product;
   },
@@ -345,11 +357,7 @@ export const productService = {
       await tx.product.delete({ where: { id: product.id } });
     });
     
-    await _clearCatalogCache();
-    if (redis && redis.isOpen) {
-      await redis.del(`catalog:product:${product.id}`).catch(()=>{});
-      await redis.del(`catalog:product:${product.slug}`).catch(()=>{});
-    }
+    _invalidateProductEntries(product.id, product.slug);
 
     return product;
   },
@@ -365,11 +373,7 @@ export const productService = {
 
     const result = await productRepository.update(productId, { status: 'APPROVED', rejectionReason: null });
 
-    _clearCatalogCache();
-    if (redis && redis.isOpen) {
-      redis.del(`catalog:product:${product.id}`).catch(()=>{});
-      redis.del(`catalog:product:${product.slug}`).catch(()=>{});
-    }
+    _invalidateProductEntries(product.id, product.slug);
 
     // Notify seller (fire-and-forget) — findById includes shop→seller
     if (product.shop?.seller?.userId) {
@@ -392,11 +396,7 @@ export const productService = {
 
     const result = await productRepository.update(productId, { status: 'REJECTED', rejectionReason: reason });
 
-    _clearCatalogCache();
-    if (redis && redis.isOpen) {
-      redis.del(`catalog:product:${product.id}`).catch(()=>{});
-      redis.del(`catalog:product:${product.slug}`).catch(()=>{});
-    }
+    _invalidateProductEntries(product.id, product.slug);
 
     // Notify seller (fire-and-forget)
     if (product.shop?.seller?.userId) {
@@ -412,17 +412,21 @@ export const productService = {
     return result;
   },
 
+  clearCatalogCache() {
+    const count = catalogCache.size;
+    catalogCache.clear();
+    return count;
+  },
+
+  invalidateProductCache(productId, slug) {
+    _invalidateProductEntries(productId, slug);
+  },
+
   async getPublicProducts(filters, sort, page = 1, limit = 10, cursor = null) {
     const cacheKey = `catalog:list:${Buffer.from(JSON.stringify({ filters, sort, page, limit, cursor })).toString('base64')}`;
     
-    if (redis && redis.isOpen) {
-      try {
-        const cached = await redis.get(cacheKey);
-        if (cached) return JSON.parse(cached);
-      } catch (e) {
-        console.error('Redis cache error (getPublicProducts):', e);
-      }
-    }
+    const cached = _getCatalogCache(cacheKey);
+    if (cached) return cached;
 
     const result = await productRepository.searchPublicProducts(filters, sort, page, limit, cursor);
     
@@ -430,9 +434,7 @@ export const productService = {
       result.data = await _applyCampaignModifiers(result.data);
     }
 
-    if (redis && redis.isOpen) {
-      redis.setEx(cacheKey, 3600, JSON.stringify(result)).catch(() => {}); // 1 hour TTL
-    }
+    _setCatalogCache(cacheKey, result, CATALOG_LIST_TTL_MS);
 
     return result;
   },
@@ -442,21 +444,13 @@ export const productService = {
     
     const cacheKey = `catalog:suggestions:${Buffer.from(q).toString('base64')}`;
     
-    if (redis && redis.isOpen) {
-      try {
-        const cached = await redis.get(cacheKey);
-        if (cached) return JSON.parse(cached);
-      } catch (e) {
-        console.error('Redis cache error (getSuggestions):', e);
-      }
-    }
+    const cached = _getCatalogCache(cacheKey);
+    if (cached) return cached;
 
     let result = await productRepository.getSuggestions(q);
     result = await _applyCampaignModifiers(result);
     
-    if (redis && redis.isOpen) {
-      redis.setEx(cacheKey, 3600, JSON.stringify(result)).catch(() => {}); // 1 hour TTL
-    }
+    _setCatalogCache(cacheKey, result, CATALOG_LIST_TTL_MS);
 
     return result;
   },
@@ -468,14 +462,8 @@ export const productService = {
     
     const cacheKey = `catalog:product:${slugOrId}`;
     
-    if (redis && redis.isOpen) {
-      try {
-        const cached = await redis.get(cacheKey);
-        if (cached) return JSON.parse(cached);
-      } catch (e) {
-        console.error('Redis cache error (getPublicProduct):', e);
-      }
-    }
+    const cached = _getCatalogCache(cacheKey);
+    if (cached) return cached;
 
     let product = await productRepository.findBySlug(slugOrId);
     if (!product) {
@@ -488,9 +476,7 @@ export const productService = {
 
     product = await _applyCampaignModifiers(product);
 
-    if (redis && redis.isOpen) {
-      redis.setEx(cacheKey, 86400, JSON.stringify(product)).catch(() => {}); // 24 hours TTL
-    }
+    _setCatalogCache(cacheKey, product, CATALOG_PRODUCT_TTL_MS);
 
     return product;
   }

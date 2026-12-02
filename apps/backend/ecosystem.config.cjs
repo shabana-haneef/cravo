@@ -1,7 +1,7 @@
 module.exports = {
   apps: [{
     name: 'cravo-backend',
-    script: './src/app.js',
+    script: './src/server.js',
     instances: 'max',
     exec_mode: 'cluster',
     watch: false,

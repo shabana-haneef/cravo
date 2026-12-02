@@ -6,17 +6,13 @@ import { AppError } from '../../../shared/errors/AppError.js';
 import { delhiveryShipmentController } from '../controllers/delhiveryShipmentController.js';
 
 
-// Mock queue manager before imports
-await jest.unstable_mockModule('../../../shared/utils/queue.manager.js', () => {
-  return {
-    createQueue: jest.fn(() => ({
-      add: jest.fn().mockResolvedValue(true)
-    })),
-    createWorker: jest.fn()
-  };
-});
+// Mock PostgreSQL advisory locks before importing reconciliation job
+await jest.unstable_mockModule('../../../shared/utils/pgAdvisoryLock.js', () => ({
+  acquirePgAdvisoryLock: jest.fn(async () => jest.fn()),
+  closeAdvisoryLockPool: jest.fn(),
+}));
 
-const { startReconciliationJob } = await import('../jobs/reconciliation.job.js');
+const { runPeriodicReconciliationJob } = await import('../jobs/reconciliation.job.js');
 
 describe('Seller Fulfillment Workflow - Production Readiness', () => {
   beforeEach(() => {
@@ -173,8 +169,6 @@ describe('Seller Fulfillment Workflow - Production Readiness', () => {
 
   describe('7. Reconciliation Job', () => {
     it('processes stale shipments', async () => {
-      const { createWorker } = await import('../../../shared/utils/queue.manager.js');
-      
       prisma.delivery.findMany.mockResolvedValue([
         { id: 'del_1', trackingNumber: 'AWB123', status: 'IN_TRANSIT', orderId: 'ord_1' }
       ]);
@@ -184,9 +178,7 @@ describe('Seller Fulfillment Workflow - Production Readiness', () => {
       ]);
       prisma.delivery.findUnique.mockResolvedValue({ id: 'del_1', status: 'IN_TRANSIT', order: {} });
       
-      startReconciliationJob();
-      const jobFn = createWorker.mock.calls[0][1];
-      await jobFn({});
+      await runPeriodicReconciliationJob();
 
       expect(prisma.delivery.findMany).toHaveBeenCalled();
       // trackShipment is now a batch API — called with an array of waybills

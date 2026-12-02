@@ -5,7 +5,9 @@ import zlib from 'zlib';
 import { promisify } from 'util';
 import axios from 'axios';
 import prisma from '../../../lib/prisma.js';
-import { redis } from '../../../config/redis.js';
+import { SitemapService } from '../../seo/services/sitemap.service.js';
+import { categoryService } from '../../categories/services/category.service.js';
+import { productService } from '../../products/services/product.service.js';
 
 const execAsync = promisify(exec);
 
@@ -44,17 +46,10 @@ export const quickActionsService = {
     let clearedKeys = 0;
     const start = Date.now();
 
-    // Reset Redis cache keys
-    if (redis && redis.isOpen) {
-      const cacheKeys = await redis.keys('cache:*');
-      const catalogKeys = await redis.keys('catalog:*');
-      const categoriesKeys = await redis.keys('categories:*');
-      const sitemapKeys = await redis.keys('sitemap:*');
-      const allKeys = [...cacheKeys, ...catalogKeys, ...categoriesKeys, ...sitemapKeys];
-      if (allKeys.length > 0) {
-        clearedKeys = await redis.del(allKeys);
-      }
-    }
+    // Clear in-memory sitemap, category, and product caches
+    clearedKeys += SitemapService.clearCache();
+    clearedKeys += categoryService.clearCache();
+    clearedKeys += productService.clearCatalogCache();
 
     // Reset any local in-memory cache if it exists (simulate or clear global cache objects)
     if (global.myMemoryCache) {
@@ -191,25 +186,6 @@ export const quickActionsService = {
       serviceName: 'Database Connection',
       status: dbStatus,
       responseTime: Date.now() - dbStart
-    });
-
-    // Check Redis Connectivity
-    const redisStart = Date.now();
-    let redisStatus = 'Down';
-    try {
-      if (redis && redis.isOpen) {
-        await redis.ping();
-        redisStatus = 'Healthy';
-      } else {
-        redisStatus = 'Warning';
-      }
-    } catch (e) {
-      redisStatus = 'Down';
-    }
-    services.push({
-      serviceName: 'Redis Connection',
-      status: redisStatus,
-      responseTime: Date.now() - redisStart
     });
 
     // Check SMTP/Resend connectivity
